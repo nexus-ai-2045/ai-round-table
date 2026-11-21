@@ -359,11 +359,12 @@ def _socket_prompt(inv_id, participant, snapshot, marker, *, assignment="",
             + "\n--- 議事録（参考資料）---\n" + snapshot)
 
 
-def collect_socket(tp: TopicPaths, inv_id: str) -> dict:
+def collect_socket(tp: TopicPaths, inv_id: str, *, lock_timeout_s: float | None = None) -> dict:
     """Correlate the app transcript reply before invoking canonical collection."""
     from . import claude_socket, watcher
     from .schema import validate_opinion
-    with _invocation_lock(tp, inv_id):
+    lock_options = {} if lock_timeout_s is None else {"timeout_s": lock_timeout_s}
+    with _invocation_lock(tp, inv_id, **lock_options):
         request, snapshot, receipt = _paths(tp, inv_id)
         record = _read(receipt)
         if not record or record.get("transport") != "claude-socket":
@@ -377,6 +378,11 @@ def collect_socket(tp: TopicPaths, inv_id: str) -> dict:
             return {"ok": False, "reason": "socket-invocation-not-collectable"}
         observed = claude_socket.reply(record["claude_target"], inv_id, record["participant"])
         if not observed:
+            if record.get("response_uuid") is not None or record.get("response_sha256") is not None:
+                record.pop("response_uuid", None)
+                record.pop("response_sha256", None)
+                record.update(model_receipt_verified=False, next_action="socket-collect")
+                _save(receipt, record)
             return {"ok": False, "state": "waiting", "next_action": "socket-collect"}
         data = json.loads(observed["text"])
         if (validate_opinion(data) or data.get("invocation_id") != inv_id
@@ -398,4 +404,5 @@ def collect_socket(tp: TopicPaths, inv_id: str) -> dict:
         if not output.exists():
             from .atomicio import atomic_write
             atomic_write(output, raw)
-    return watcher.collect(tp, Journal.load(tp), inv_id, record["participant"], timeout_s=0)
+    return watcher.collect(tp, Journal.load(tp), inv_id, record["participant"],
+                           timeout_s=0, lock_timeout_s=lock_timeout_s)

@@ -79,6 +79,56 @@ def test_resolve_and_revalidate(seat):
     assert transport.revalidate_target(target)['session_id'] == SESSION
 
 
+def test_cli_wait_collects_answer_through_isolated_socket(seat, tmp_path, monkeypatch, capsys):
+    from roundtable import handoff, minutes, packet
+    from roundtable.cli import main
+    from roundtable.journal import Journal
+    from roundtable.paths import ensure_topic
+
+    tp = ensure_topic(tmp_path, 'local-seat')
+    minutes.create(tp, '既存チャットからの回収', ['claude'])
+    minutes.make_snapshot(tp)
+    inv = Journal.load(tp).new_invocation('claude', 3)
+    handoff.capture_request(tp, inv, packet.build(tp, 'claude', inv))
+    resolve = transport.resolve_target
+    monkeypatch.setattr(transport, 'resolve_target',
+                        lambda sid, config_dir=None: resolve(sid, config_dir or seat['config']))
+    handoff.prepare(tp, inv, transport='claude-socket', claude_session=SESSION)
+    received, errors = [], []
+
+    def respond():
+        try:
+            peer, _ = seat['server'].accept()
+            with peer:
+                frame = json.loads(peer.makefile('rb').readline())
+                received.append(frame)
+                write_record(seat, dict(type='user', sessionId=SESSION, message=frame['message']))
+                result = dict(invocation_id=inv, participant='claude', opinion='回収できる',
+                              claims=[dict(claim='同じ依頼の回答', evidence_type='argument',
+                                           evidence='依頼番号と参加者を照合する')])
+                write_record(seat, dict(type='assistant', sessionId=SESSION, uuid=str(uuid.uuid4()),
+                                       message=dict(role='assistant', stop_reason='end_turn',
+                                                    content=json.dumps(result))))
+                peer.sendall(b'{}\n')
+        except Exception as exc:
+            errors.append(exc)
+
+    worker = threading.Thread(target=respond)
+    worker.start()
+    try:
+        assert handoff.deliver(tp, inv)['state'] == 'submitted'
+        capsys.readouterr()
+        assert main(['socket-collect', 'local-seat', '--root', str(tmp_path),
+                     '--invocation', inv, '--timeout', '5', '--poll-interval', '.01']) == 0
+        assert json.loads(capsys.readouterr().out)['ok']
+        assert Journal.load(tp).is_merged(inv)
+        assert len(received) == 1 and not errors
+        assert (tp.scratch / f'{inv}.json').exists()
+    finally:
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+
+
 def test_real_local_process_restart_rejects_old_binding_and_resolves_new():
     """Exercise process replacement with isolated Unix servers, never the real app."""
     with tempfile.TemporaryDirectory(dir='/private/tmp' if sys.platform == 'darwin' else None) as raw:
