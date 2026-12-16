@@ -304,7 +304,7 @@ def test_socket_wait_rechecks_changed_answer(
 
     assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 0
     assert collection_clock.sleeps == [.1, .1]
-    assert json.loads((tp.scratch / f"{inv}.json").read_text()) == json.loads(updated["text"])
+    assert json.loads((tp.scratch / f"{inv}.json").read_text(encoding="utf-8")) == json.loads(updated["text"])
 
 
 def test_socket_wait_releases_lock_and_observes_cancellation(
