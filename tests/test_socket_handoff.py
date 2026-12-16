@@ -219,3 +219,150 @@ def test_receipt_failure_blocks_send_and_keeps_prepared(tmp_path, monkeypatch):
     with pytest.raises(ValueError):
         handoff.deliver(tp, inv)
     assert handoff.status(tp, inv)["state"] == "prepared"
+
+
+@pytest.fixture
+def collection_clock(monkeypatch):
+    from types import SimpleNamespace
+    from roundtable import cli
+
+    clock = SimpleNamespace(now=0.0, sleeps=[], after_sleep=lambda: None)
+
+    def sleep(seconds):
+        clock.sleeps.append(seconds)
+        clock.now += seconds
+        clock.after_sleep()
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(
+        monotonic=lambda: clock.now, sleep=sleep))
+    return clock
+
+
+def collect_wait(root, inv, *options):
+    from roundtable.cli import main
+    return main(["socket-collect", "local-seat", "--root", str(root),
+                 "--invocation", inv, *options])
+
+
+def test_socket_wait_collects_late_answer_without_resending(
+        tmp_path, monkeypatch, capsys, collection_clock):
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    sent = []
+    monkeypatch.setattr(socket, "send", lambda *args: sent.append(args) or {})
+    handoff.deliver(tp, inv)
+    observations = iter([None, {"text": json.dumps(answer(inv)), "response_uuid": "r1"}])
+    last = {"text": json.dumps(answer(inv)), "response_uuid": "r1"}
+    monkeypatch.setattr(socket, "reply", lambda *args: next(observations, last))
+    capsys.readouterr()
+
+    assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 0
+    assert json.loads(capsys.readouterr().out)["ok"]
+    assert Journal.load(tp).is_merged(inv)
+    assert collection_clock.sleeps == [.1, .1]
+    assert len(sent) == 1
+    original = tp.minutes.read_bytes()
+    assert collect_wait(tmp_path, inv, "--timeout", "1") == 0
+    assert json.loads(capsys.readouterr().out)["already_collected"]
+    assert tp.minutes.read_bytes() == original
+
+
+def test_socket_wait_timeout_preserves_invocation_for_later_collection(
+        tmp_path, monkeypatch, capsys, collection_clock):
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    monkeypatch.setattr(socket, "send", lambda *args: {})
+    handoff.deliver(tp, inv)
+    monkeypatch.setattr(socket, "send", lambda *args: pytest.fail("collection must not send"))
+    monkeypatch.setattr(socket, "reply", lambda *args: None)
+    capsys.readouterr()
+
+    assert collect_wait(tmp_path, inv, "--timeout", ".25", "--poll-interval", ".2") == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["state"] == "waiting" and result["timed_out"]
+    assert collection_clock.now == .25
+    assert not Journal.load(tp).is_merged(inv)
+    monkeypatch.setattr(socket, "reply", lambda *args: {
+        "text": json.dumps(answer(inv)), "response_uuid": "r1"})
+    assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 0
+    assert Journal.load(tp).is_merged(inv)
+
+
+@pytest.mark.parametrize("replacement", ["uuid", "body"])
+def test_socket_wait_rechecks_changed_answer(
+        tmp_path, monkeypatch, capsys, collection_clock, replacement):
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    monkeypatch.setattr(socket, "send", lambda *args: {})
+    handoff.deliver(tp, inv)
+    first = {"text": json.dumps(answer(inv)), "response_uuid": "r1"}
+    updated = dict(first)
+    if replacement == "uuid":
+        updated["response_uuid"] = "r2"
+    else:
+        updated["text"] = json.dumps({**answer(inv), "opinion": "変更後の回答"})
+    observations = iter([first, updated, updated])
+    monkeypatch.setattr(socket, "reply", lambda *args: next(observations))
+    capsys.readouterr()
+
+    assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 0
+    assert collection_clock.sleeps == [.1, .1]
+    assert json.loads((tp.scratch / f"{inv}.json").read_text(encoding="utf-8")) == json.loads(updated["text"])
+
+
+def test_socket_wait_releases_lock_and_observes_cancellation(
+        tmp_path, monkeypatch, capsys, collection_clock):
+    from roundtable import watcher
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    monkeypatch.setattr(socket, "send", lambda *args: {})
+    handoff.deliver(tp, inv)
+    monkeypatch.setattr(socket, "reply", lambda *args: None)
+
+    def cancel():
+        with watcher._invocation_lock(tp, inv, timeout_s=0):
+            pass
+        watcher.cancel(tp, inv)
+
+    collection_clock.after_sleep = cancel
+    capsys.readouterr()
+    assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 1
+    assert json.loads(capsys.readouterr().out)["reason"] == "socket-invocation-not-collectable"
+    assert Journal.load(tp).data["invocations"][inv]["state"] == "cancelled"
+    assert collection_clock.sleeps == [.1]
+
+
+def test_socket_wait_missing_observation_restarts_stability_check(
+        tmp_path, monkeypatch, capsys, collection_clock):
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    monkeypatch.setattr(socket, "send", lambda *args: {})
+    handoff.deliver(tp, inv)
+    observed = {"text": json.dumps(answer(inv)), "response_uuid": "r1"}
+    observations = iter([observed, None, observed, observed])
+    monkeypatch.setattr(socket, "reply", lambda *args: next(observations))
+    capsys.readouterr()
+
+    assert collect_wait(tmp_path, inv, "--timeout", "1", "--poll-interval", ".1") == 0
+    assert len(collection_clock.sleeps) == 3
+    assert Journal.load(tp).is_merged(inv)
+
+
+def test_socket_wait_busy_lock_does_not_exceed_wait_budget(
+        tmp_path, monkeypatch, capsys, collection_clock):
+    from roundtable import watcher
+    tp, inv, socket = setup_topic(tmp_path, monkeypatch)
+    monkeypatch.setattr(socket, "reply", lambda *args: pytest.fail("locked invocation"))
+    capsys.readouterr()
+    with watcher._invocation_lock(tp, inv, timeout_s=0):
+        assert collect_wait(tmp_path, inv, "--timeout", ".25", "--poll-interval", "1") == 1
+    result = json.loads(capsys.readouterr().out)
+    assert result["reason"] == "collection-busy" and result["timed_out"]
+    assert collection_clock.sleeps == [.25]
+    assert not (tp.scratch / f"{inv}.json").exists()
+
+
+@pytest.mark.parametrize("flag,value", [
+    ("--timeout", "nan"), ("--timeout", "inf"), ("--timeout", "-1"),
+    ("--poll-interval", "0"), ("--poll-interval", "nan"),
+])
+def test_socket_wait_invalid_budget_does_not_create_topic(tmp_path, flag, value):
+    with pytest.raises(SystemExit) as error:
+        collect_wait(tmp_path, "unknown", flag, value)
+    assert error.value.code == 2
+    assert not (tmp_path / "minutes").exists()

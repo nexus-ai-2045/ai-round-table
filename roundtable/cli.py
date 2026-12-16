@@ -517,10 +517,23 @@ def _cmd_socket_collect(args) -> int:
         print(json.dumps({"ok": False, "reason": "unknown-topic"}))
         return 2
     tp = ensure_topic(Path(args.root), args.slug)
-    try:
-        result = handoff.collect_socket(tp, args.invocation)
-    except (ValueError, OSError, RuntimeError) as exc:
-        result = {"ok": False, "reason": "socket-collect-failed", "detail": str(exc)}
+    deadline = time.monotonic() + args.timeout
+    while True:
+        try:
+            result = handoff.collect_socket(tp, args.invocation, lock_timeout_s=0)
+        except LockTimeout:
+            result = {"ok": False, "state": "waiting", "reason": "collection-busy",
+                      "next_action": "socket-collect"}
+        except (ValueError, OSError, RuntimeError) as exc:
+            result = {"ok": False, "reason": "socket-collect-failed", "detail": str(exc)}
+        if result.get("ok") or result.get("state") not in {"waiting", "answer-observed"}:
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            if args.timeout > 0:
+                result = {**result, "timed_out": True}
+            break
+        time.sleep(min(args.poll_interval, remaining))
     _write_last_result(tp, result)
     print(json.dumps(result, ensure_ascii=False, indent=1))
     return 0 if result.get("ok") or result.get("state") == "merged" else 1
@@ -850,6 +863,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sc.add_argument("slug")
     p_sc.add_argument("--root", required=True)
     p_sc.add_argument("--invocation", required=True)
+    p_sc.add_argument("--timeout", type=_nonnegative_seconds, default=0.0,
+                      help="返答の安定確認を待つ秒数。既定0は1回だけ確認")
+    p_sc.add_argument("--poll-interval", type=_positive_seconds, default=2.0,
+                      help="待機中の確認間隔（秒）")
     p_sc.set_defaults(func=_cmd_socket_collect)
 
     p_hs = sub.add_parser("handoff-status", help="搬出receiptと回収状態を読む")

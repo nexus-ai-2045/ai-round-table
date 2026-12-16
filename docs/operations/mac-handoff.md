@@ -1,17 +1,17 @@
-# Macの席への依頼受渡し
+# `Mac`の席への依頼受渡し
 
 現在の搬送は、既存アプリ席への`claude-socket`と、人が貼り付ける`claude-desktop`です。
 `CMUX`は廃止し、過去の受領記録は保全します。通常の運用データは製品の作業場所とは別の`Git ROOT`へ保存します。
 
 ## 設計の不変条件
 
-- 発行済みinvocationに対して一つの依頼・snapshot・搬送先を固定します。
-- 製品成果物、回答原文、議事録、搬出receiptは別々に保存します。
-- 依頼変更・hash不一致・別の搬送先への再利用は拒否します。
-- 外部投入直前にsendingを記録します。投入後の例外・timeoutは送達不明にし、自動再送しません。
+- 発行済み`invocation`に対して一つの依頼・`snapshot`・搬送先を固定します。
+- 製品成果物、回答原文、議事録、搬出`receipt`は別々に保存します。
+- 依頼変更・`hash`不一致・別の搬送先への再利用は拒否します。
+- 外部投入直前に`sending`を記録します。投入後の例外・`timeout`は送達不明にし、自動再送しません。
 - `submitted`は搬出だけ、`clipboard-ready`は貼付前です。回答完成とは区別します。
-- 取消・回収と同じinvocation排他を使い、終了した依頼へ送信しません。
-- 休止中Desktopの会話をCLIのresumeや新規席にすり替えません。
+- 取消・回収と同じ`invocation`排他を使い、終了した依頼へ送信しません。
+- 休止中`Desktop`の会話を`CLI`の`resume`や新規席にすり替えません。
 
 ## 実行環境の前提
 
@@ -20,26 +20,26 @@
 
 ## 使用順序
 
-`ROOT`は絶対パスを使います。最初に既存dispatcherで議題と依頼を作ります。
+`ROOT`は絶対パスを使います。最初に既存`dispatcher`で議題と依頼を作ります。
 
 ```bash
 ai-roundtable new-topic TOPIC --topic '議題' --participants cc --root ROOT
 ai-roundtable dispatch TOPIC --participant cc --no-clipboard --async --root ROOT
 ```
 
-返されたinvocationを`INV`に使います。`handoff`の既定はローカル準備のみです。
+返された`invocation`を`INV`に使います。`handoff`の既定はローカル準備のみです。
 `--apply`が搬出の明示指定です。準備済みの同じ依頼と送り先を使用します。
 
-Claude Desktop Codeの場合：
+`Claude` `Desktop` `Code`の場合：
 
 ```bash
 ai-roundtable handoff TOPIC --invocation INV --transport claude-desktop --root ROOT
 ai-roundtable handoff TOPIC --invocation INV --transport claude-desktop --apply --root ROOT
 ```
 
-既存の対象CodeセッションのLocal環境・読取権限・保存先を確認し、準備されたpacketを貼り付けます。
+既存の対象`Code`セッションの`Local`環境・読取権限・保存先を確認し、準備された`packet`を貼り付けます。
 送信が無効なオフラインのリモート席へは投入しません。別セッション作成は対象変更として明示します。
-GUIで入力欄に置いただけの状態を送信済みとせず、画面の受理と回答の生成を別に確認します。
+`GUI`で入力欄に置いただけの状態を送信済みとせず、画面の受理と回答の生成を別に確認します。
 
 回収と状態確認：
 
@@ -49,8 +49,8 @@ ai-roundtable collect-pending TOPIC --timeout 30 --root ROOT
 ai-roundtable cancel TOPIC --invocation INV --root ROOT
 ```
 
-搬出失敗を新規invocationの自動発行やTier3への自動縮退で隠しません。
-送達不明の場合は同じinvocationで回収を確認し、席への再送を繰り返しません。
+搬出失敗を新規`invocation`の自動発行や`Tier3`への自動縮退で隠しません。
+送達不明の場合は同じ`invocation`で回収を確認し、席への再送を繰り返しません。
 
 ## `Claude socket`による既存チャットへの受渡し
 
@@ -73,9 +73,7 @@ ai-roundtable handoff TOPIC --invocation INV --transport claude-socket \
 ai-roundtable handoff TOPIC --invocation INV --transport claude-socket \
   --claude-session SESSION_UUID --apply --root ROOT
 ai-roundtable handoff-status TOPIC --invocation INV --root ROOT
-ai-roundtable socket-collect TOPIC --invocation INV --root ROOT
-# answer-observed の後、同じ回答が安定していることをもう一度照合
-ai-roundtable socket-collect TOPIC --invocation INV --root ROOT
+ai-roundtable socket-collect TOPIC --invocation INV --root ROOT --timeout 30
 ```
 
 `--apply` のない`handoff`はローカル準備だけです。送信前に `sending` と宛先を保存し、
@@ -90,12 +88,17 @@ ai-roundtable socket-collect TOPIC --invocation INV --root ROOT
 期限を過ぎた受付票と使用済みの記録は、次に受付票を書く時に削除します。
 受付票は、手元の出力フックが「この返答は円卓の依頼への返答か」を照合するためだけに使います。
 フック側は、アプリが記録した送信元（`origin.kind: peer` と `verifiedPeerPid`）・セッション・
-期限・回答JSONの形式が受付票と一致する時だけ、人向けの出力検査を省きます。
+期限・回答`JSON`の形式が受付票と一致する時だけ、人向けの出力検査を省きます。
 
 回収は送信後の対象会話記録にある依頼番号・メッセージ番号・参加者と、
 最終返答の`JSON/schema`を照合します。初回は `answer-observed` として保留し、
 回答の`UUID`と本文`hash`が続けて一致した時だけ既存の`collector`で議事録へ取り込みます。
 `answer-observed` の `ok=false` は回収未完了を示します。
+`socket-collect --timeout 30` は未到着・初回観測・他の回収処理との競合時だけ、期限まで再確認します。
+既定の確認間隔は2秒で、`--poll-interval`で変更できます。待機中は依頼のロックを解放し、取消を受け付けます。
+期限に達した未回収結果は`timed_out: true`、終了コード1で返し、依頼を失敗・取消へ変更しません。
+期限は再確認の待機に適用し、実行中のローカル読取り・検査を強制終了する期限ではありません。
+`--timeout`を省略した既定の0は従来どおり1回だけ確認するため、初回観測の後に再実行します。
 再回収は `already_collected` を返し、議事録を重複更新しません。
 別入力の割込み、取消、未知の会話記録や不完全な返答は未回収のままです。
 待機中は `socket-collect` を再実行し、`handoff --apply` は繰り返しません。
@@ -110,6 +113,26 @@ ai-roundtable socket-collect TOPIC --invocation INV --root ROOT
 既存の`Mac`実機スモークでは3件の`invocation`で送信・返答`JSON`の照合・議事録回収を確認しています。
 これはその3依頼の観測で、今回の変更で実機送信を再実行した記録ではありません。
 `Linux`の実席往復、常設の自動継続、すべての`Desktop`バージョンでの互換性は未確認です。
+
+### 既存チャット連携の設計判断（2026-11-21）
+
+既存の送信と回収を再利用し、有限待機だけを既存の`socket-collect`へ加えます。
+新しい中継サーバー・結果用`API`・キュー・常駐処理は設けません。
+`collect-pending`は回答ファイルを扱う入口なので、会話記録内の返答には`socket-collect`を使います。
+
+比較した一次資料と採否は次のとおりです。
+
+| 候補・資料 | 判断 |
+|---|---|
+| [公式のセッション用ソケット](https://code.claude.com/docs/en/cross-session-messaging#the-sessions-inbox-socket) | 既存プロセスへの到達経路として採用。受信の保留・拒否は尊重し、ソケットの存在を受領証明にしない |
+| [提供元のチャネル実装](https://github.com/anthropics/claude-plugins-official/blob/main/external_plugins/fakechat/server.ts) | 依頼と返信を識別子で結ぶ考え方を参照。`Channel`の起動・サーバー・ブラウザー`UI`は今回の条件には不要 |
+| [ローカルセッション返答読取りの機能要望](https://github.com/anthropics/claude-code/issues/102365) | 利用者の報告として参照。公式の双方向`API`が揃った証拠とは扱わず、既存の実験的な会話記録`adapter`を維持 |
+
+通信形式を新しく推測せず、対象の再照合・相関付き最終回答・連続した安定確認・再送禁止を維持します。
+受入条件は、遅い回答を1回の`CLI`呼出しで回収でき、回答変更・期限切れ・取消・ロック競合でも
+誤回収や再送をせず、再実行で議事録を重複更新しないことです。
+自動試験は隔離したデータとローカル通信を使い、実際の`Claude`チャットには送信しません。
+現在のアプリ版での実往復と、通常`CLI`への導入は別の受入確認です。
 
 ## 作業範囲を固定した実装依頼
 
@@ -145,35 +168,34 @@ ai-roundtable handoff TOPIC --root ROOT --invocation INV \
 並列に回帰試験を実行する場合は、それぞれ異なる`--basetemp=.pytest-tmp-<用途>`を指定します。
 既定の一時ディレクトリを共有すると、互いの試験用ファイルを消して誤失敗になります。
 
-## Desktopの担当再開
+## `Desktop`の担当再開
 
-[Claude公式資料](https://code.claude.com/docs/en/desktop#work-across-sessions)は
-Desktop内部のCodeセッション間の読取・送信を説明しています。これは外部CLIからの制御APIではありません。
-実席へ最初の依頼を渡した後にDesktop内部で担当へ連絡する場合も、正確なセッションを指定し、
+[提供元の公式資料](https://code.claude.com/docs/en/desktop#work-across-sessions)は
+`Desktop`内部の`Code`セッション間の読取・送信を説明しています。これは外部`CLI`からの制御`API`ではありません。
+実席へ最初の依頼を渡した後に`Desktop`内部で担当へ連絡する場合も、正確なセッションを指定し、
 再開要求の受理と相手の作業結果を別々に確認します。クリップボードやファイル作成だけでは再開成功にしません。
 
-無人で全Desktop会話を起動する機能は保証範囲外です。今回の製品機能は既存席への受渡しと回収までで、
-GUI接続はユーザー指定の実席による検証を必要とします。定期化やhook/settingsの自動登録は行いません。
+無人で全`Desktop`会話を起動する機能は保証範囲外です。今回の製品機能は既存席への受渡しと回収までで、
+`GUI`接続はユーザー指定の実席による検証を必要とします。定期化や`hook/settings`の自動登録は行いません。
 
 ## 正本と更新・切替
 
 | 対象 | 正本・役割 |
 |---|---|
-| 製品コード | `nexus-ai-2045/ai-round-table` のmain。ローカル同期先は `$HOME/Projects/Documents/.repos/<INTERNAL_ROOT>/ai-round-table` |
-| 通常CLI | `$HOME/.local/bin/ai-roundtable`。固定wheelから導入し、開発worktreeのeditable参照を残さない |
-| cmux搬送 | `Projects/shared/scripts/cmux_file_signal.py`。共通基盤担当が更新し、製品側へ複製しない |
-| 議題の進行・回答 | 指定ROOT配下のGit検証付きjournal/minutes。last-resultは最新表示であり正本の代用にしない |
-| 作業・試験の保全 | 完了worktreeは利用先がないことを確認し、必要な差分・履歴・試験証拠を検証付きarchiveへ移して整理 |
+| 製品コード | `nexus-ai-2045/ai-round-table` の`main`。ローカル同期先は `$HOME/Projects/Documents/.repos/<INTERNAL_ROOT>/ai-round-table` |
+| 通常`CLI` | `$HOME/.local/bin/ai-roundtable`。固定`wheel`から導入し、開発`worktree`の`editable`参照を残さない |
+| 議題の進行・回答 | 指定`ROOT`配下の`Git`検証付き`journal/minutes`。`last-result`は最新表示であり正本の代用にしない |
+| 作業・試験の保全 | 完了`worktree`は利用先がないことを確認し、必要な差分・履歴・試験証拠を検証付き`archive`へ移して整理 |
 
-更新は小さく行います。mainの更新を確認し、変更範囲のCI・レビューを確認してから新しいwheelを作り、
-同じ通常CLIへ導入します。旧wheelと旧SHAは復元用に保持します。未commit差分のあるcheckoutには上書きせず、
-担当・差分・保全先を照合してから同期します。自動pullやdirty差分の自動破棄は行いません。
+更新は小さく行います。`main`の更新を確認し、変更範囲の`CI`・レビューを確認してから新しい`wheel`を作り、
+同じ通常`CLI`へ導入します。旧`wheel`と旧`SHA`は復元用に保持します。未`commit`差分のある`checkout`には上書きせず、
+担当・差分・保全先を照合してから同期します。自動`pull`や`dirty`差分の自動破棄は行いません。
 
-切替前に旧collectorの終了を確認し、同じtopicで旧版と新版を並走させません。
-導入後はcheckout外でCLI起動と同じPythonによるwrapper起動を確認し、専用topicで1依頼・1回答を実測します。
+切替前に旧`collector`の終了を確認し、同じ`topic`で旧版と新版を並走させません。
+導入後は`checkout`外で`CLI`起動と同じ`Python`による`wrapper`起動を確認し、専用`topic`で1依頼・1回答を実測します。
 回答1件、再回収不変、元担当への通知受理と実処理を確認してから運用へ戻します。
-失敗時はjournalとreceiptを読み、preparedの事前失敗だけを環境修復後に再実行します。
-送達不明・通知claim済みは再送せず、対象の実状態を確認します。
+失敗時は`journal`と`receipt`を読み、`prepared`の事前失敗だけを環境修復後に再実行します。
+送達不明・通知`claim`済みは再送せず、対象の実状態を確認します。
 
-新しい修復を採用したら[検証記録](collection-recovery-verification.md)へ対象SHA・結果・残件を追記し、
+新しい修復を採用したら[検証記録](collection-recovery-verification.md)へ対象`SHA`・結果・残件を追記し、
 検知した不具合には再発を捉える試験を対応させます。コード、導入、実往復、担当の採用を一つの成功に混ぜません。
