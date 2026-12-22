@@ -2,6 +2,8 @@
 
 # 公開準備レビュー記録
 
+> 2026-12-22 から、このリポジトリでは repo-preflight と AI Ratchet Gate を使っていません。以下は当時の記録です。
+
 > 本書の過去の公開準備・非公開保持の判断は当時の履歴です。現在のリポジトリは公開済みであり、可視性は操作直前に既存の検査入口で取得します。最新の統合結果は対象のプルリクエストと検査結果、完了条件は[ロードマップ](docs/ROADMAP.md)を参照してください。
 
 repo-preflight の検査結果と、それに対する人間の判断を記録します。
@@ -34,36 +36,11 @@ repo-preflight の検査結果と、それに対する人間の判断を記録�
 - `workflow_dispatch` で BASE と HEAD が同一（空 diff）のときは差分検査を緑にしない（fail-closed）
 - 既存の `test.yml`（pytest）は別契約。本節の開発保証とは混ぜない
 
-### 手元同等の確認手順
-
-feature 枝で `origin/main` との差分がある状態で実行する（`BASE==HEAD` は意図的に失敗させる）。
+### 手元の確認手順
 
 ```bash
-# 1) ai-ratchet-gate（tracked∧ignored の新規悪化だけ deny）
-python -m pip install --require-hashes -r requirements-tools.txt
-python -m ai_ratchet_gate --repo .
-
-# 2) repo-preflight（上流 clone。検査ロジックはコピーしない）
-REPO_PREFLIGHT_SHA=4fc1190c2020ec8c19a9b0c62749369e0439fbaf
-git clone --no-checkout https://github.com/nexus-ai-2045/repo-preflight.git /tmp/repo-preflight
-git -C /tmp/repo-preflight checkout --detach "$REPO_PREFLIGHT_SHA"
-test "$(git -C /tmp/repo-preflight rev-parse HEAD)" = "$REPO_PREFLIGHT_SHA"
-
-git fetch origin main
-BASE="$(git rev-parse origin/main)"
-HEAD="$(git rev-parse HEAD)"
-test "$BASE" != "$HEAD"  # 空diff fail-closed
-
-python /tmp/repo-preflight/scripts/consistency_gate.py \
-  --repo . --base-ref "$BASE" --require-config --require-mode shadow --json
-
-python /tmp/repo-preflight/scripts/readiness_scan.py \
-  --repo . --release --consistency-base-ref origin/main
+python -m pytest -q
 ```
-
-Actions で同等確認する場合は、feature 枝を選んで `repository-guarantees` を `workflow_dispatch` する（default branch 直上だと空 diff で fail-closed）。
-
-`REPO_PREFLIGHT_SHA` は repo-preflight の `main` に入っている commit にする。PR ブランチの SHA は squash merge と枝削除のあと clone から取れなくなり、`checkout` が `unable to read tree` で止まる。
 
 ## 検査記録
 

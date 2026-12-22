@@ -4,6 +4,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  merge_group:
+    types: [checks_requested]
   workflow_dispatch:
 
 # テストのみなので書き込み権限は不要
@@ -60,3 +62,11 @@ jobs:
         # -rx で xfail（未検証の前提）も一覧に出す。CONTRIBUTING の約束 2 と対。
         # --durations=20 は初実走のホットスポット実測用。
         run: python -m pytest -q -rx --durations=20 --ignore=tests/test_basetemp_safety.py
+
+  # main の必須チェック名。このワークフローのジョブが全部成功した時だけ成功にする。
+  all-green:
+    if: always()
+    needs: [pytest]
+    runs-on: ubuntu-latest
+    steps:
+      - run: test "${{ needs.pytest.result }}" = success
