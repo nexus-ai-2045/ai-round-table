@@ -6,6 +6,7 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case codex
     case cursor
     case grok
+    case chrome
     case chatgpt
 
     var id: String { rawValue }
@@ -17,18 +18,20 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return "Codex"
         case .cursor: return "Cursor"
         case .grok: return "Grok"
+        case .chrome: return "Chrome"
         case .chatgpt: return "ChatGPT"
         }
     }
 
-    var shortCode: String {
+    var shortLabel: String {
         switch self {
-        case .antigravity: return "A"
-        case .claude: return "C"
-        case .codex: return "X"
-        case .cursor: return "Cu"
-        case .grok: return "G"
-        case .chatgpt: return "GP"
+        case .antigravity: return "AGY"
+        case .claude: return "Claude"
+        case .codex: return "Codex"
+        case .cursor: return "Cursor"
+        case .grok: return "Grok"
+        case .chrome: return "Chrome"
+        case .chatgpt: return "ChatGPT"
         }
     }
 
@@ -39,6 +42,7 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return "hurricane"
         case .cursor: return "cube.fill"
         case .grok: return "sparkles"
+        case .chrome: return "globe"
         case .chatgpt: return "bubble.left.and.bubble.right.fill"
         }
     }
@@ -50,6 +54,7 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return "ChatGPT"
         case .cursor: return "Cursor"
         case .grok: return "Grok Bot"
+        case .chrome: return "Google Chrome"
         case .chatgpt: return "ChatGPT"
         }
     }
@@ -61,7 +66,27 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return Color(red: 0.35, green: 0.85, blue: 0.68)
         case .cursor: return Color(red: 0.72, green: 0.62, blue: 1.0)
         case .grok: return Color(red: 0.95, green: 0.78, blue: 0.30)
+        case .chrome: return Color(red: 0.45, green: 0.82, blue: 0.45)
         case .chatgpt: return Color(red: 0.25, green: 0.78, blue: 0.62)
+        }
+    }
+}
+
+enum PanelWidthMode: String, Codable, Sendable {
+    case wide
+    case compact
+
+    var targetRatio: CGFloat {
+        switch self {
+        case .wide: return 0.48
+        case .compact: return 0.24
+        }
+    }
+
+    var fallbackWidth: CGFloat {
+        switch self {
+        case .wide: return 700
+        case .compact: return 344
         }
     }
 }
@@ -73,15 +98,6 @@ enum PStackMode: String, CaseIterable, Codable, Identifiable, Sendable {
     case review = "レビュー"
 
     var id: String { rawValue }
-
-    var pstackHint: String {
-        switch self {
-        case .design: return "sharpen → architect → interrogate"
-        case .research: return "how + why → bro → teach"
-        case .implement: return "poteto-mode (worktree) → interrogate"
-        case .review: return "interrogate → adversary check"
-        }
-    }
 }
 
 enum SeatStatus: String, Codable, Sendable {
@@ -133,6 +149,62 @@ struct DeckState: Codable, Sendable {
     var bridgeConnected: Bool
     var magnetStatusText: String
 
+    // v2 UI state (defaults keep backward compatibility with Python bridge JSON)
+    var activeRightProvider: AIProvider = .antigravity
+    var selectedChromeProfile: String = "Default"
+    var widthMode: PanelWidthMode = .wide
+    var aelStatusLabel: String = "AEL: 検証待機"
+
+    enum CodingKeys: String, CodingKey {
+        case selectedProviderFilter, selectedRepoFilter, activeSessionId, sessions, usages
+        case usageExpanded, bridgeConnected, magnetStatusText
+        case activeRightProvider, selectedChromeProfile, widthMode, aelStatusLabel
+    }
+
+    init(
+        selectedProviderFilter: AIProvider?,
+        selectedRepoFilter: String,
+        activeSessionId: String,
+        sessions: [RoundtableSession],
+        usages: [ProviderUsage],
+        usageExpanded: Bool,
+        bridgeConnected: Bool,
+        magnetStatusText: String,
+        activeRightProvider: AIProvider = .antigravity,
+        selectedChromeProfile: String = "Default",
+        widthMode: PanelWidthMode = .wide,
+        aelStatusLabel: String = "AEL: 検証待機"
+    ) {
+        self.selectedProviderFilter = selectedProviderFilter
+        self.selectedRepoFilter = selectedRepoFilter
+        self.activeSessionId = activeSessionId
+        self.sessions = sessions
+        self.usages = usages
+        self.usageExpanded = usageExpanded
+        self.bridgeConnected = bridgeConnected
+        self.magnetStatusText = magnetStatusText
+        self.activeRightProvider = activeRightProvider
+        self.selectedChromeProfile = selectedChromeProfile
+        self.widthMode = widthMode
+        self.aelStatusLabel = aelStatusLabel
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.selectedProviderFilter = try c.decodeIfPresent(AIProvider.self, forKey: .selectedProviderFilter)
+        self.selectedRepoFilter = try c.decodeIfPresent(String.self, forKey: .selectedRepoFilter) ?? "すべてのリポジトリ"
+        self.activeSessionId = try c.decodeIfPresent(String.self, forKey: .activeSessionId) ?? ""
+        self.sessions = try c.decodeIfPresent([RoundtableSession].self, forKey: .sessions) ?? []
+        self.usages = try c.decodeIfPresent([ProviderUsage].self, forKey: .usages) ?? []
+        self.usageExpanded = try c.decodeIfPresent(Bool.self, forKey: .usageExpanded) ?? false
+        self.bridgeConnected = try c.decodeIfPresent(Bool.self, forKey: .bridgeConnected) ?? true
+        self.magnetStatusText = try c.decodeIfPresent(String.self, forKey: .magnetStatusText) ?? "右スナップ待機中"
+        self.activeRightProvider = try c.decodeIfPresent(AIProvider.self, forKey: .activeRightProvider) ?? .antigravity
+        self.selectedChromeProfile = try c.decodeIfPresent(String.self, forKey: .selectedChromeProfile) ?? "Default"
+        self.widthMode = try c.decodeIfPresent(PanelWidthMode.self, forKey: .widthMode) ?? .wide
+        self.aelStatusLabel = try c.decodeIfPresent(String.self, forKey: .aelStatusLabel) ?? "AEL: 検証待機"
+    }
+
     var activeSession: RoundtableSession? {
         sessions.first(where: { $0.id == activeSessionId }) ?? sessions.first
     }
@@ -147,46 +219,51 @@ struct DeckState: Codable, Sendable {
         ]
 
         let mainThreads: [SeatThread] = [
-            SeatThread(id: "t1", provider: .antigravity, role: "司令塔・統合", title: "Roundtable Deck 全体構成とマグネット連動", repoName: "ai-round-table", status: .running, updatedAgo: "1m", isSubthread: false, summary: "SwiftUI + AXUIElement の右スナップ設計案を出力中"),
-            SeatThread(id: "t2", provider: .claude, role: "構造設計", title: "1セッション×複数リポのSSOT境界設計", repoName: "nexus_ai", status: .done, updatedAgo: "3m", isSubthread: false, summary: "外部 Git ROOT 分離＋Spec vN 不変版管理を提案"),
-            SeatThread(id: "t3", provider: .codex, role: "並列実装", title: "ローカルHTTPブリッジ＆残量プローブ実装", repoName: "ai-round-table", status: .running, updatedAgo: "2m", isSubthread: false, summary: "worktree/bridge-api にて pytest 実行中"),
-            SeatThread(id: "t4", provider: .cursor, role: "UI・リファクタ", title: "↳ btw: 利用上限バー展開とキーボード操作", repoName: "ai-round-table", status: .waitingHuman, updatedAgo: "5m", isSubthread: true, summary: "ショートカット案2件の採否待ち"),
-            SeatThread(id: "t5", provider: .grok, role: "逆張りレビュー", title: "AX権限なし縮退と競合リスク点検", repoName: "nexus_ai", status: .done, updatedAgo: "6m", isSubthread: false, summary: "送達不明時の自動再送禁止ルールを確認済み")
+            SeatThread(id: "t1", provider: .antigravity, role: "司令塔・統合", title: "Roundtable Deck ワイド2カラム＆折り紙タブ設計", repoName: "ai-round-table", status: .running, updatedAgo: "1m", isSubthread: false, summary: "左48%ワークスペース＋右52%仮想タブスタックの座標同期を確認中"),
+            SeatThread(id: "t2", provider: .claude, role: "構造設計", title: "1セッション×複数リポのSSOT＆AEL境界設計", repoName: "nexus_ai", status: .done, updatedAgo: "3m", isSubthread: false, summary: "採用 Spec vN を .ael/ 制約へ落とし ael check で決定論検証する構成を提案"),
+            SeatThread(id: "t3", provider: .codex, role: "並列実装", title: "常駐HTTPブリッジ＆neku_modeロール展開実装", repoName: "ai-round-table", status: .running, updatedAgo: "2m", isSubthread: false, summary: "worktree/deck-mvp にてヘッドレス E2E テストを実行中"),
+            SeatThread(id: "t4", provider: .cursor, role: "UI・リファクタ", title: "↳ btw: Chrome プロファイル切替とキーボード操作", repoName: "ai-round-table", status: .waitingHuman, updatedAgo: "5m", isSubthread: true, summary: "Profile 1 / Profile 2 の右側スナップ挙動の採否待ち"),
+            SeatThread(id: "t5", provider: .grok, role: "逆張りレビュー", title: "AX権限なし縮退と送達不明時の安全停止チェック", repoName: "nexus_ai", status: .done, updatedAgo: "6m", isSubthread: false, summary: "delivery-unknown での自動再送禁止ルールを確認済み")
         ]
 
         let gateReason: String? = (name == "decision_gate")
-            ? "Claude（外部Git正本）と Cursor（ローカルSQLiteキャッシュ併用）で設計が分岐しています。採用案を選んでください。"
+            ? "Claude（.ael/ 静的制約必須）と Cursor（軽量 JSON Schema のみ）で設計が分岐しています。採用案を選んでください。"
             : nil
-
-        let phaseLabel: String = {
-            switch name {
-            case "decision_gate": return "判断ゲート待ち"
-            case "parallel_running": return "4席 並列実行中"
-            default: return "合議・並列進行中"
-            }
-        }()
 
         let session1 = RoundtableSession(
             id: "sess-1",
             slug: "roundtable-deck-mvp",
-            title: "Roundtable Deck GUI 統合設計",
+            title: "AI Round Table 統合開発",
             repos: ["ai-round-table", "nexus_ai"],
             mode: name == "parallel_running" ? .implement : .design,
-            phaseLabel: phaseLabel,
+            phaseLabel: name == "decision_gate" ? "判断ゲート待ち" : "合議・並列進行中",
             gateReason: gateReason,
             threads: mainThreads
         )
 
         let session2 = RoundtableSession(
             id: "sess-2",
+            slug: "kindle-markdown",
+            title: "Kindle→Markdown 自動化",
+            repos: ["kindle_to_markdown"],
+            mode: .implement,
+            phaseLabel: "撮影ジョブ稼働中",
+            gateReason: nil,
+            threads: [
+                SeatThread(id: "t6", provider: .codex, role: "実装", title: "OCR 出力の章見出し補正", repoName: "kindle_to_markdown", status: .running, updatedAgo: "4m", isSubthread: false, summary: "ページ境界の結合ルールを検証中")
+            ]
+        )
+
+        let session3 = RoundtableSession(
+            id: "sess-3",
             slug: "memory-graph-mcp",
-            title: "nexus-memory-graph MCP 読取り連携",
+            title: "nexus-memory-graph 連携",
             repos: ["ai-round-table", "nexus-memory-graph"],
             mode: .research,
             phaseLabel: "調査完了",
             gateReason: nil,
             threads: [
-                SeatThread(id: "t6", provider: .antigravity, role: "調査", title: "MCP 3秒タイムアウト Fail-Open 検証", repoName: "nexus-memory-graph", status: .done, updatedAgo: "18m", isSubthread: false, summary: "未起動時も円卓コア継続を確認")
+                SeatThread(id: "t7", provider: .antigravity, role: "調査", title: "MCP 3秒 Fail-Open 読取り契約", repoName: "nexus-memory-graph", status: .done, updatedAgo: "18m", isSubthread: false, summary: "未起動時も円卓コア継続を確認")
             ]
         )
 
@@ -194,11 +271,15 @@ struct DeckState: Codable, Sendable {
             selectedProviderFilter: nil,
             selectedRepoFilter: "すべてのリポジトリ",
             activeSessionId: "sess-1",
-            sessions: [session1, session2],
+            sessions: [session1, session2, session3],
             usages: baseUsages,
             usageExpanded: (name == "usage_expanded"),
             bridgeConnected: true,
-            magnetStatusText: "右スナップ待機中"
+            magnetStatusText: "右スナップ待機中",
+            activeRightProvider: .antigravity,
+            selectedChromeProfile: "Default",
+            widthMode: (name == "compact") ? .compact : .wide,
+            aelStatusLabel: "AEL: check 準備済"
         )
     }
 }

@@ -14,6 +14,7 @@ from typing import Any
 
 from .atomicio import atomic_write
 from .filelock import FileLock
+from .neku_mode import build_role_packets
 from .read_model import export_topic
 
 _PROVIDER_LABELS = {
@@ -142,12 +143,23 @@ def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]
     queue_path = queue_dir / "deck_dispatch_queue.json"
     lock_path = queue_dir / ".deck_dispatch.lock"
 
+    plan = build_role_packets(
+        topic_slug=slug,
+        prompt=prompt,
+        mode_name=mode,
+        providers=[str(p) for p in providers],
+        repos=[root.name],
+    )
     entry = {
         "queued_at": datetime.now(timezone.utc).isoformat(),
         "topic_slug": slug,
-        "mode": mode,
+        "mode": plan["mode_label"],
+        "pstack_flow": plan["pstack_flow"],
+        "require_decision_gate": plan["require_decision_gate"],
+        "require_ael_check": plan["require_ael_check"],
         "prompt": prompt,
         "providers": [str(p) for p in providers],
+        "role_packets": plan["packets"],
         "status": "queued",
     }
 

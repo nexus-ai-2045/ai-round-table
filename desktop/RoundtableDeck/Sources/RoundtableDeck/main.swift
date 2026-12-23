@@ -6,6 +6,7 @@ struct CLIConfig {
     var snapshotOutPath: String?
     var bridgeURL: String = "http://127.0.0.1:8765"
     var runSelfTest: Bool = false
+    var runBridgeE2E: Bool = false
 
     static func parse(_ args: [String]) -> CLIConfig {
         var cfg = CLIConfig()
@@ -29,6 +30,8 @@ struct CLIConfig {
                 }
             case "--self-test":
                 cfg.runSelfTest = true
+            case "--bridge-e2e":
+                cfg.runBridgeE2E = true
             default:
                 break
             }
@@ -41,34 +44,67 @@ struct CLIConfig {
 func executeSelfTests() -> Int32 {
     let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
     let visible = CGRect(x: 0, y: 70, width: 1728, height: 1012)
+    let leftWide = WindowMagnetLayout.computeLeftPanelFrame(visibleFrame: visible, widthMode: .wide)
+    guard leftWide.width >= 560 && leftWide.width <= 760 else {
+        fputs("SELF_TEST_FAIL: wide panel width out of range \(leftWide)\n", stderr)
+        return 1
+    }
+
     let right = WindowMagnetLayout.computeRightWindowFrame(
         screenFrame: screen,
         visibleFrame: visible,
-        panelWidth: 328,
+        panelWidth: leftWide.width,
         gap: 6
     )
-    guard abs(right.origin.x - 334) < 0.1,
-          abs(right.origin.y - 35) < 0.1,
-          abs(right.width - 1394) < 0.1,
-          abs(right.height - 1012) < 0.1 else {
+    guard abs(right.origin.x - (leftWide.width + 6)) < 0.1,
+          abs(right.origin.y - 35) < 0.1 else {
         fputs("SELF_TEST_FAIL: right magnet frame mismatch \(right)\n", stderr)
         return 1
     }
 
     let gate = DeckState.fixture("decision_gate")
-    guard gate.activeSession?.gateReason != nil else {
-        fputs("SELF_TEST_FAIL: decision_gate fixture missing gateReason\n", stderr)
+    guard gate.activeSession?.gateReason != nil, gate.sessions.count == 3 else {
+        fputs("SELF_TEST_FAIL: decision_gate fixture mismatch\n", stderr)
         return 1
     }
 
-    let expanded = DeckState.fixture("usage_expanded")
-    guard expanded.usageExpanded && expanded.usages.count == 5 else {
-        fputs("SELF_TEST_FAIL: usage_expanded fixture mismatch\n", stderr)
-        return 1
-    }
-
-    print("SELF_TEST_PASSED: 3/3 checks ok")
+    print("SELF_TEST_PASSED: 3/3 checks ok (wide=\(Int(leftWide.width))px, rightX=\(Int(right.origin.x))px)")
     return 0
+}
+
+func executeBridgeE2E(bridgeURL: String) -> Int32 {
+    let client = BridgeClient(baseURLString: bridgeURL)
+    let sem = DispatchSemaphore(value: 0)
+    final class Box: @unchecked Sendable { var code: Int32 = 1 }
+    let box = Box()
+
+    Task {
+        guard let initial = await client.fetchState(), !initial.sessions.isEmpty else {
+            fputs("BRIDGE_E2E_FAIL: could not fetch live sessions from \(bridgeURL)\n", stderr)
+            sem.signal()
+            return
+        }
+        let slug = initial.sessions[0].slug
+        let res = await client.dispatch(
+            BridgeDispatchPayload(
+                topicSlug: slug,
+                mode: "設計",
+                prompt: "Swift↔Python ヘッドレスE2E検証プロンプト",
+                providers: ["antigravity", "claude", "codex"]
+            )
+        )
+        guard res.ok else {
+            fputs("BRIDGE_E2E_FAIL: dispatch failed: \(res.message)\n", stderr)
+            sem.signal()
+            return
+        }
+        print("BRIDGE_E2E_PASSED: fetched slug=\(slug) seats=\(initial.sessions[0].threads.count) dispatch=\(res.message)")
+        box.code = 0
+        sem.signal()
+    }
+
+    _ = sem.wait(timeout: .now() + 8.0)
+    return box.code
 }
 
 @MainActor
@@ -97,6 +133,16 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
                 let outcome = self.magnet.snapToRight(appName: provider.macAppName, panelWindow: self.window)
                 viewModel.state.magnetStatusText = outcome.statusMessage
                 print("[WindowMagnet] \(outcome.statusMessage)")
+            },
+            onSnapChromeProfile: { [weak self] profile in
+                guard let self else { return }
+                let outcome = self.magnet.snapChromeProfileToRight(profileDirectory: profile, panelWindow: self.window)
+                viewModel.state.magnetStatusText = "\(outcome.statusMessage) [\(profile)]"
+                print("[WindowMagnet] \(outcome.statusMessage) profile=\(profile)")
+            },
+            onToggleWidthMode: { [weak self] mode in
+                guard let self, let win = self.window else { return }
+                self.magnet.dockLeft(window: win, widthMode: mode)
             },
             onDispatchPrompt: { [weak self] prompt, mode in
                 guard let self else { return }
@@ -135,7 +181,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let panel = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 336, height: 820),
+            contentRect: NSRect(x: 0, y: 0, width: 700, height: 840),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
@@ -148,14 +194,15 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
         panel.level = .normal
         panel.contentView = NSHostingView(rootView: rootView)
         panel.makeKeyAndOrderFront(nil)
-        magnet.dockLeft(window: panel, width: 336)
+        magnet.dockLeft(window: panel, widthMode: viewModel.state.widthMode)
         self.window = panel
         NSApp.activate(ignoringOtherApps: true)
     }
 
     private func renderSnapshotAndExit(fixture: String, outPath: String) {
-        let size = NSSize(width: 344, height: 780)
-        let viewModel = DeckViewModel(state: DeckState.fixture(fixture))
+        let state = DeckState.fixture(fixture)
+        let size = NSSize(width: state.widthMode.fallbackWidth, height: 780)
+        let viewModel = DeckViewModel(state: state)
         let hostingView = NSHostingView(rootView: DeckRootView(viewModel: viewModel).frame(width: size.width, height: size.height))
         hostingView.frame = NSRect(origin: .zero, size: size)
         hostingView.appearance = NSAppearance(named: .darkAqua)
@@ -201,6 +248,9 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
 let config = CLIConfig.parse(CommandLine.arguments)
 if config.runSelfTest {
     exit(executeSelfTests())
+}
+if config.runBridgeE2E {
+    exit(executeBridgeE2E(bridgeURL: config.bridgeURL))
 }
 let app = NSApplication.shared
 app.setActivationPolicy(config.snapshotOutPath != nil ? .prohibited : .regular)

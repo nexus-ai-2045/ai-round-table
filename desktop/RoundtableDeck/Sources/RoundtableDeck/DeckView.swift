@@ -15,13 +15,19 @@ final class DeckViewModel: ObservableObject {
 struct DeckRootView: View {
     @ObservedObject var viewModel: DeckViewModel
     var onSnapProvider: ((AIProvider) -> Void)?
+    var onSnapChromeProfile: ((String) -> Void)?
+    var onToggleWidthMode: ((PanelWidthMode) -> Void)?
     var onDispatchPrompt: ((String, PStackMode) -> Void)?
 
     private var state: DeckState { viewModel.state }
 
-    private let bgMain = Color(red: 0.11, green: 0.115, blue: 0.13)
-    private let bgCard = Color(red: 0.155, green: 0.16, blue: 0.18)
+    private let bgRail = Color(red: 0.09, green: 0.095, blue: 0.11)
+    private let bgMain = Color(red: 0.115, green: 0.12, blue: 0.138)
+    private let bgCard = Color(red: 0.16, green: 0.168, blue: 0.19)
     private let borderSubtle = Color.white.opacity(0.08)
+
+    private let origamiProviders: [AIProvider] = [.antigravity, .claude, .codex, .cursor, .grok, .chrome]
+    private let chromeProfiles = ["Default", "Profile 1", "Profile 2", "Profile 3"]
 
     var filteredThreads: [SeatThread] {
         guard let session = state.activeSession else { return [] }
@@ -40,41 +46,18 @@ struct DeckRootView: View {
         VStack(spacing: 0) {
             topHeaderBar
             Divider().background(borderSubtle)
-            providerIconStrip
-            Divider().background(borderSubtle)
-            sessionControlBar
-            Divider().background(borderSubtle)
 
-            ScrollView {
-                VStack(alignment: .leading, spacing: 10) {
-                    if let session = state.activeSession {
-                        activeSessionBanner(session)
-                        if let gate = session.gateReason {
-                            decisionGateCard(gate)
-                        }
-                    }
-
-                    sectionHeader("参加席・並列スレッド", count: filteredThreads.count)
-
-                    VStack(spacing: 4) {
-                        ForEach(filteredThreads) { thread in
-                            threadRow(thread)
-                        }
-                    }
-
-                    if state.sessions.count > 1 {
-                        sectionHeader("他の議題セッション", count: state.sessions.count - 1)
-                        ForEach(state.sessions.filter { $0.id != state.activeSessionId }) { sess in
-                            otherSessionRow(sess)
-                        }
-                    }
+            if state.widthMode == .wide {
+                HStack(spacing: 0) {
+                    topicsSidebarRail
+                        .frame(width: 215)
+                    Divider().background(borderSubtle)
+                    activeWorkspacePane
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
+            } else {
+                activeWorkspacePane
             }
 
-            Divider().background(borderSubtle)
-            composerSection
             Divider().background(borderSubtle)
             usageFooterSection
         }
@@ -90,82 +73,249 @@ struct DeckRootView: View {
                 .font(.system(size: 13))
             Text("Roundtable Deck")
                 .font(.system(size: 13, weight: .semibold))
+
+            Text(state.aelStatusLabel)
+                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2.5)
+                .background(Color.purple.opacity(0.22))
+                .foregroundColor(Color(red: 0.82, green: 0.72, blue: 1.0))
+                .clipShape(Capsule())
+
             Spacer()
+
             HStack(spacing: 4) {
                 Circle()
                     .fill(state.bridgeConnected ? Color.green : Color.orange)
                     .frame(width: 6, height: 6)
                 Text(state.bridgeConnected ? "SSOT同期" : "オフライン")
                     .font(.system(size: 10, weight: .medium))
-                    .foregroundColor(.white.opacity(0.65))
+                    .foregroundColor(.white.opacity(0.68))
             }
             .padding(.horizontal, 6)
             .padding(.vertical, 3)
             .background(Color.white.opacity(0.06))
             .clipShape(Capsule())
+
+            Button {
+                let next: PanelWidthMode = (state.widthMode == .wide) ? .compact : .wide
+                viewModel.state.widthMode = next
+                onToggleWidthMode?(next)
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: state.widthMode == .wide ? "sidebar.leading" : "rectangle.split.2x1.fill")
+                        .font(.system(size: 10.5))
+                    Text(state.widthMode == .wide ? "50%" : "細身")
+                        .font(.system(size: 9.5, weight: .semibold))
+                }
+                .foregroundColor(.white.opacity(0.82))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3.5)
+                .background(Color.white.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("左パネル幅を 50%（ワイド）⇄ コンパクトで切替")
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
+        .background(bgRail)
     }
 
-    private var providerIconStrip: some View {
-        HStack(spacing: 6) {
-            Button {
-                viewModel.state.selectedProviderFilter = nil
-            } label: {
-                Text("All")
+    private var topicsSidebarRail: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            HStack {
+                Text("話題・ワークスペース")
                     .font(.system(size: 10.5, weight: .semibold))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 4)
-                    .background(state.selectedProviderFilter == nil ? Color.white.opacity(0.16) : Color.clear)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .foregroundColor(.white.opacity(0.55))
+                Spacer()
+                Text("\(state.sessions.count)")
+                    .font(.system(size: 10, design: .monospaced))
+                    .foregroundColor(.white.opacity(0.45))
             }
-            .buttonStyle(.plain)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
 
-            ForEach([AIProvider.antigravity, .claude, .codex, .cursor, .grok], id: \.self) { provider in
-                let isSelected = state.selectedProviderFilter == provider
-                Button {
-                    viewModel.state.selectedProviderFilter = isSelected ? nil : provider
-                    onSnapProvider?(provider)
-                } label: {
-                    Image(systemName: provider.sfSymbol)
-                        .font(.system(size: 12))
-                        .foregroundColor(isSelected ? provider.accentColor : provider.accentColor.opacity(0.85))
-                        .frame(width: 26, height: 24)
-                        .background(isSelected ? provider.accentColor.opacity(0.22) : Color.white.opacity(0.04))
+            Divider().background(borderSubtle)
+
+            ScrollView {
+                VStack(spacing: 5) {
+                    ForEach(state.sessions) { sess in
+                        let isActive = sess.id == state.activeSessionId
+                        let runningCount = sess.threads.filter { $0.status == .running }.count
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Image(systemName: isActive ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 9, weight: .bold))
+                                    .foregroundColor(.white.opacity(0.5))
+                                Text(sess.title)
+                                    .font(.system(size: 11.5, weight: isActive ? .semibold : .medium))
+                                    .lineLimit(1)
+                                Spacer(minLength: 2)
+                                if sess.gateReason != nil {
+                                    Circle().fill(Color.orange).frame(width: 6, height: 6)
+                                } else if runningCount > 0 {
+                                    Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                                }
+                            }
+
+                            HStack(spacing: 4) {
+                                Text(sess.repos.joined(separator: " · "))
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.48))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(sess.mode.rawValue)
+                                    .font(.system(size: 9))
+                                    .foregroundColor(.white.opacity(0.5))
+                            }
+
+                            if isActive {
+                                HStack(spacing: 4) {
+                                    ForEach(sess.threads.prefix(5)) { t in
+                                        Image(systemName: t.provider.sfSymbol)
+                                            .font(.system(size: 9))
+                                            .foregroundColor(t.provider.accentColor)
+                                            .padding(3)
+                                            .background(t.provider.accentColor.opacity(0.14))
+                                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                                    }
+                                }
+                                .padding(.top, 2)
+                            }
+                        }
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 8)
+                        .background(isActive ? Color.blue.opacity(0.18) : Color.white.opacity(0.025))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(isSelected ? provider.accentColor.opacity(0.7) : Color.clear, lineWidth: 1)
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(isActive ? Color.blue.opacity(0.55) : Color.clear, lineWidth: 1)
                         )
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.state.activeSessionId = sess.id
+                            if let firstProv = sess.threads.first?.provider {
+                                viewModel.state.activeRightProvider = firstProv
+                                onSnapProvider?(firstProv)
+                            }
+                        }
+                    }
                 }
-                .buttonStyle(.plain)
-                .help("\(provider.displayName) をフィルタ＆右側へマグネット表示")
+                .padding(8)
+            }
+        }
+        .background(bgRail)
+    }
+
+    private var activeWorkspacePane: some View {
+        VStack(spacing: 0) {
+            origamiTabStrip
+            Divider().background(borderSubtle)
+            sessionControlBar
+            Divider().background(borderSubtle)
+
+            ScrollView {
+                VStack(alignment: .leading, spacing: 10) {
+                    if let session = state.activeSession {
+                        activeSessionBanner(session)
+                        if let gate = session.gateReason {
+                            decisionGateCard(gate)
+                        }
+                    }
+
+                    sectionHeader("この話題の参加席（クリックで右側GUI＆該当チャットへ切替）", count: filteredThreads.count)
+
+                    VStack(spacing: 5) {
+                        ForEach(filteredThreads) { thread in
+                            threadRow(thread)
+                        }
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 10)
             }
 
-            Spacer()
+            Divider().background(borderSubtle)
+            composerSection
+        }
+    }
 
-            Button {
-                if let active = state.selectedProviderFilter ?? state.activeSession?.threads.first?.provider {
-                    onSnapProvider?(active)
+    private var origamiTabStrip: some View {
+        HStack(spacing: 6) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 5) {
+                    ForEach(origamiProviders, id: \.self) { provider in
+                        let isRightActive = state.activeRightProvider == provider
+                        let isRunning = state.activeSession?.threads.contains(where: { $0.provider == provider && $0.status == .running }) ?? false
+                        Button {
+                            viewModel.state.activeRightProvider = provider
+                            if provider == .chrome {
+                                onSnapChromeProfile?(state.selectedChromeProfile)
+                            } else {
+                                onSnapProvider?(provider)
+                            }
+                        } label: {
+                            HStack(spacing: 4) {
+                                Image(systemName: provider.sfSymbol)
+                                    .font(.system(size: 10))
+                                    .foregroundColor(provider.accentColor)
+                                Text(provider.shortLabel)
+                                    .font(.system(size: 10.5, weight: isRightActive ? .semibold : .medium))
+                                    .foregroundColor(isRightActive ? .white : .white.opacity(0.78))
+                                    .lineLimit(1)
+                                    .fixedSize(horizontal: true, vertical: false)
+                                if isRunning {
+                                    Circle().fill(Color.cyan).frame(width: 5, height: 5)
+                                }
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 5)
+                            .background(isRightActive ? provider.accentColor.opacity(0.24) : Color.white.opacity(0.04))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6)
+                                    .stroke(isRightActive ? provider.accentColor.opacity(0.75) : Color.white.opacity(0.06), lineWidth: 1)
+                            )
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+            }
+
+            Menu {
+                ForEach(chromeProfiles, id: \.self) { prof in
+                    Button("Chrome: \(prof)") {
+                        viewModel.state.selectedChromeProfile = prof
+                        viewModel.state.activeRightProvider = .chrome
+                        onSnapChromeProfile?(prof)
+                    }
                 }
             } label: {
-                Image(systemName: "rectangle.split.2x1.fill")
-                    .font(.system(size: 11))
-                    .foregroundColor(.white.opacity(0.8))
-                    .frame(width: 24, height: 24)
-                    .background(Color.white.opacity(0.07))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                HStack(spacing: 3) {
+                    Image(systemName: "person.crop.circle")
+                        .font(.system(size: 10))
+                    Text(state.selectedChromeProfile)
+                        .font(.system(size: 10, weight: .medium))
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+                .foregroundColor(.white.opacity(0.8))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4.5)
+                .background(Color.white.opacity(0.07))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            .buttonStyle(.plain)
-            .help("選択中AIのウィンドウを右隣へマグネット配置")
+            .menuStyle(.borderlessButton)
+            .fixedSize()
         }
         .padding(.horizontal, 10)
         .padding(.vertical, 6)
+        .background(Color.black.opacity(0.18))
     }
 
     private var sessionControlBar: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Menu {
                 Button("すべてのリポジトリ") { viewModel.state.selectedRepoFilter = "すべてのリポジトリ" }
                 ForEach(state.activeSession?.repos ?? [], id: \.self) { repo in
@@ -187,6 +337,10 @@ struct DeckRootView: View {
 
             Spacer()
 
+            Text("pstack:")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.5))
+
             Picker("", selection: $viewModel.selectedMode) {
                 ForEach(PStackMode.allCases) { mode in
                     Text(mode.rawValue).tag(mode)
@@ -197,7 +351,7 @@ struct DeckRootView: View {
             .frame(width: 82)
             .controlSize(.small)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, 5)
         .background(Color.white.opacity(0.02))
     }
@@ -206,35 +360,34 @@ struct DeckRootView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .top) {
                 Text(session.title)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .lineLimit(2)
+                    .font(.system(size: 13.5, weight: .semibold))
                 Spacer()
                 Text(session.phaseLabel)
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2.5)
+                    .font(.system(size: 10, weight: .semibold))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
                     .background(session.gateReason != nil ? Color.orange.opacity(0.25) : Color.blue.opacity(0.22))
                     .foregroundColor(session.gateReason != nil ? Color.orange : Color(red: 0.55, green: 0.78, blue: 1.0))
                     .clipShape(Capsule())
             }
 
-            HStack(spacing: 4) {
+            HStack(spacing: 5) {
                 ForEach(session.repos, id: \.self) { repo in
                     Text(repo)
-                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
-                        .padding(.horizontal, 5)
+                        .font(.system(size: 10, weight: .medium, design: .monospaced))
+                        .padding(.horizontal, 6)
                         .padding(.vertical, 2)
                         .background(Color.white.opacity(0.07))
-                        .foregroundColor(.white.opacity(0.75))
+                        .foregroundColor(.white.opacity(0.78))
                         .clipShape(RoundedRectangle(cornerRadius: 4))
                 }
                 Spacer()
-                Text("pstack: \(viewModel.selectedMode.rawValue)")
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.white.opacity(0.5))
+                Text("右表示中: \(state.activeRightProvider.displayName)")
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundColor(state.activeRightProvider.accentColor)
             }
         }
-        .padding(10)
+        .padding(11)
         .background(bgCard)
         .overlay(
             RoundedRectangle(cornerRadius: 9)
@@ -250,16 +403,16 @@ struct DeckRootView: View {
                     .font(.system(size: 11))
                     .foregroundColor(.orange)
                 Text("人間判断ゲート（停止中）")
-                    .font(.system(size: 11, weight: .bold))
+                    .font(.system(size: 11.5, weight: .bold))
                     .foregroundColor(.orange)
             }
             Text(reason)
-                .font(.system(size: 10.5))
-                .foregroundColor(.white.opacity(0.88))
+                .font(.system(size: 11))
+                .foregroundColor(.white.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
 
-            HStack(spacing: 6) {
-                Button("案を比較・採用") {}
+            HStack(spacing: 8) {
+                Button("案を比較・採用 → Spec vN 確定") {}
                     .buttonStyle(.borderedProminent)
                     .tint(.orange)
                     .controlSize(.small)
@@ -268,7 +421,7 @@ struct DeckRootView: View {
                     .controlSize(.small)
             }
         }
-        .padding(10)
+        .padding(11)
         .background(Color.orange.opacity(0.11))
         .overlay(
             RoundedRectangle(cornerRadius: 9)
@@ -281,35 +434,35 @@ struct DeckRootView: View {
         HStack {
             Text(title)
                 .font(.system(size: 10.5, weight: .semibold))
-                .foregroundColor(.white.opacity(0.5))
+                .foregroundColor(.white.opacity(0.52))
             Spacer()
             Text("\(count)")
                 .font(.system(size: 10, weight: .medium, design: .monospaced))
-                .foregroundColor(.white.opacity(0.4))
+                .foregroundColor(.white.opacity(0.42))
         }
         .padding(.horizontal, 2)
-        .padding(.top, 2)
     }
 
     private func threadRow(_ thread: SeatThread) -> some View {
-        HStack(alignment: .top, spacing: 8) {
+        let isFocused = state.activeRightProvider == thread.provider
+        return HStack(alignment: .top, spacing: 9) {
             if thread.isSubthread {
                 Rectangle()
                     .fill(Color.white.opacity(0.18))
-                    .frame(width: 1.5, height: 34)
+                    .frame(width: 1.5, height: 36)
                     .padding(.leading, 8)
             }
 
             Image(systemName: thread.provider.sfSymbol)
-                .font(.system(size: 12))
+                .font(.system(size: 13))
                 .foregroundColor(thread.provider.accentColor)
-                .frame(width: 18, height: 18)
+                .frame(width: 20, height: 20)
                 .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text(thread.title)
-                        .font(.system(size: 11.5, weight: .medium))
+                        .font(.system(size: 12, weight: .medium))
                         .lineLimit(1)
                     Spacer(minLength: 4)
                     statusBadge(thread.status)
@@ -318,7 +471,7 @@ struct DeckRootView: View {
                         .foregroundColor(.white.opacity(0.45))
                 }
 
-                HStack(spacing: 5) {
+                HStack(spacing: 6) {
                     Text(thread.role)
                         .font(.system(size: 9.5, weight: .semibold))
                         .padding(.horizontal, 5)
@@ -330,25 +483,25 @@ struct DeckRootView: View {
                     Text(thread.repoName)
                         .font(.system(size: 9.5, design: .monospaced))
                         .foregroundColor(.white.opacity(0.48))
-                        .lineLimit(1)
                 }
 
                 Text(thread.summary)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(.white.opacity(0.68))
-                    .lineLimit(1)
+                    .font(.system(size: 11))
+                    .foregroundColor(.white.opacity(0.75))
+                    .lineLimit(2)
             }
         }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 7)
-        .background(Color.white.opacity(0.035))
+        .padding(.horizontal, 10)
+        .padding(.vertical, 8)
+        .background(isFocused ? thread.provider.accentColor.opacity(0.09) : Color.white.opacity(0.035))
         .overlay(
             RoundedRectangle(cornerRadius: 8)
-                .stroke(Color.white.opacity(0.05), lineWidth: 1)
+                .stroke(isFocused ? thread.provider.accentColor.opacity(0.45) : Color.white.opacity(0.05), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 8))
         .contentShape(Rectangle())
         .onTapGesture {
+            viewModel.state.activeRightProvider = thread.provider
             onSnapProvider?(thread.provider)
         }
     }
@@ -358,79 +511,51 @@ struct DeckRootView: View {
         switch status {
         case .running:
             HStack(spacing: 3) {
-                Circle()
-                    .fill(Color.cyan)
-                    .frame(width: 6, height: 6)
-                Text("稼働")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundColor(.cyan)
+                Circle().fill(Color.cyan).frame(width: 6, height: 6)
+                Text("稼働").font(.system(size: 9.5, weight: .semibold)).foregroundColor(.cyan)
             }
         case .waitingHuman:
             Text("承認待")
-                .font(.system(size: 9, weight: .bold))
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
+                .font(.system(size: 9.5, weight: .bold))
+                .padding(.horizontal, 5)
+                .padding(.vertical, 1.5)
                 .background(Color.orange.opacity(0.25))
                 .foregroundColor(.orange)
-                .clipShape(RoundedRectangle(cornerRadius: 3))
+                .clipShape(RoundedRectangle(cornerRadius: 4))
         case .done:
             Image(systemName: "checkmark.circle.fill")
-                .font(.system(size: 10))
+                .font(.system(size: 10.5))
                 .foregroundColor(.green.opacity(0.85))
         case .error:
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 10))
+                .font(.system(size: 10.5))
                 .foregroundColor(.red)
         case .idle:
             EmptyView()
         }
     }
 
-    private func otherSessionRow(_ sess: RoundtableSession) -> some View {
-        HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(sess.title)
-                    .font(.system(size: 11, weight: .medium))
-                    .lineLimit(1)
-                Text(sess.repos.joined(separator: " · "))
-                    .font(.system(size: 9.5, design: .monospaced))
-                    .foregroundColor(.white.opacity(0.45))
-            }
-            Spacer()
-            Text(sess.phaseLabel)
-                .font(.system(size: 9.5))
-                .foregroundColor(.white.opacity(0.55))
-        }
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(Color.white.opacity(0.025))
-        .clipShape(RoundedRectangle(cornerRadius: 7))
-        .onTapGesture {
-            viewModel.state.activeSessionId = sess.id
-        }
-    }
-
     private var composerSection: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("1セッション対話 → 全席へ役割分散")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundColor(.white.opacity(0.55))
+                Text("1セッション統合対話 → 全席へ pstack(\(viewModel.selectedMode.rawValue)) 役割分散")
+                    .font(.system(size: 10.5, weight: .semibold))
+                    .foregroundColor(.white.opacity(0.62))
                 Spacer()
                 Text(state.magnetStatusText)
-                    .font(.system(size: 9.5))
-                    .foregroundColor(.white.opacity(0.45))
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.48))
                     .lineLimit(1)
             }
 
-            HStack(spacing: 6) {
-                TextField("議題・設計相談・並列実装の指示を入力...", text: $viewModel.promptText)
+            HStack(spacing: 8) {
+                TextField("この話題への指示・合議テーマ・並列実装タスクを入力...", text: $viewModel.promptText)
                     .textFieldStyle(.plain)
-                    .font(.system(size: 11.5))
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 6)
+                    .font(.system(size: 12))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
                     .background(Color.white.opacity(0.07))
-                    .clipShape(RoundedRectangle(cornerRadius: 7))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
 
                 Button {
                     let text = viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -438,18 +563,23 @@ struct DeckRootView: View {
                     onDispatchPrompt?(text, viewModel.selectedMode)
                     viewModel.promptText = ""
                 } label: {
-                    Image(systemName: "paperplane.fill")
-                        .font(.system(size: 11))
-                        .foregroundColor(.white)
-                        .frame(width: 28, height: 26)
-                        .background(Color(red: 0.25, green: 0.52, blue: 0.96))
-                        .clipShape(RoundedRectangle(cornerRadius: 7))
+                    HStack(spacing: 4) {
+                        Image(systemName: "paperplane.fill")
+                            .font(.system(size: 11))
+                        Text("分散送信")
+                            .font(.system(size: 11, weight: .semibold))
+                    }
+                    .foregroundColor(.white)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
+                    .background(Color(red: 0.25, green: 0.52, blue: 0.96))
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 9)
         .background(Color.white.opacity(0.02))
     }
 
@@ -458,14 +588,14 @@ struct DeckRootView: View {
             if state.usageExpanded {
                 VStack(spacing: 6) {
                     ForEach(state.usages) { u in
-                        HStack(spacing: 6) {
+                        HStack(spacing: 8) {
                             Image(systemName: u.provider.sfSymbol)
-                                .font(.system(size: 10))
+                                .font(.system(size: 10.5))
                                 .foregroundColor(u.provider.accentColor)
-                                .frame(width: 14)
+                                .frame(width: 16)
                             Text(u.provider.displayName)
-                                .font(.system(size: 10.5, weight: .medium))
-                                .frame(width: 68, alignment: .leading)
+                                .font(.system(size: 11, weight: .medium))
+                                .frame(width: 78, alignment: .leading)
                             GeometryReader { geo in
                                 ZStack(alignment: .leading) {
                                     RoundedRectangle(cornerRadius: 3)
@@ -475,20 +605,20 @@ struct DeckRootView: View {
                                         .frame(width: geo.size.width * CGFloat(min(100, max(0, u.usedPercent))) / 100.0)
                                 }
                             }
-                            .frame(height: 5)
+                            .frame(height: 6)
                             Text("\(u.usedPercent)%")
-                                .font(.system(size: 10, design: .monospaced))
-                                .frame(width: 28, alignment: .trailing)
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .frame(width: 32, alignment: .trailing)
                             Text(u.resetAtLabel)
-                                .font(.system(size: 9.5))
-                                .foregroundColor(.white.opacity(0.5))
-                                .frame(width: 56, alignment: .trailing)
+                                .font(.system(size: 10))
+                                .foregroundColor(.white.opacity(0.55))
+                                .frame(width: 72, alignment: .trailing)
                         }
                     }
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(Color.black.opacity(0.25))
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .background(Color.black.opacity(0.28))
                 Divider().background(borderSubtle)
             }
 
@@ -497,19 +627,19 @@ struct DeckRootView: View {
                     viewModel.state.usageExpanded.toggle()
                 }
             } label: {
-                HStack(spacing: 8) {
+                HStack(spacing: 10) {
                     Text("利用上限")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(.white.opacity(0.58))
+                        .foregroundColor(.white.opacity(0.6))
 
-                    ForEach(state.usages.prefix(3)) { u in
+                    ForEach(state.usages.prefix(5)) { u in
                         HStack(spacing: 3) {
                             Image(systemName: u.provider.sfSymbol)
                                 .font(.system(size: 9.5))
                                 .foregroundColor(u.provider.accentColor)
                             Text("\(u.usedPercent)%")
                                 .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                                .foregroundColor(.white.opacity(0.85))
+                                .foregroundColor(.white.opacity(0.86))
                         }
                     }
 
@@ -519,11 +649,12 @@ struct DeckRootView: View {
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(.white.opacity(0.55))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 .padding(.vertical, 7)
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
         }
+        .background(bgRail)
     }
 }

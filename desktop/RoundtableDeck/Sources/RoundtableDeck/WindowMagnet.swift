@@ -10,7 +10,7 @@ enum MagnetOutcome: Equatable, Sendable {
     var statusMessage: String {
         switch self {
         case .snapped(let app, _):
-            return "🧲 \(app) を右側へスナップしました"
+            return "🧲 \(app) を右側タブ領域へスナップ"
         case .activatedOnly(let app, let reason):
             return "\(app) を前面化（\(reason)）"
         case .appNotRunning(let app):
@@ -20,7 +20,6 @@ enum MagnetOutcome: Equatable, Sendable {
 }
 
 struct WindowMagnetLayout {
-    /// 左パネルのすぐ右隣にターゲットウィンドウを配置する座標（AX座標系：左上原点）を計算する
     static func computeRightWindowFrame(
         screenFrame: CGRect,
         visibleFrame: CGRect,
@@ -29,20 +28,21 @@ struct WindowMagnetLayout {
     ) -> CGRect {
         let targetX = visibleFrame.minX + panelWidth + gap
         let targetWidth = max(400, visibleFrame.maxX - targetX)
-        // AppKit (左下原点) -> Accessibility (左上原点) 変換
         let axTopY = screenFrame.maxY - visibleFrame.maxY
         return CGRect(x: targetX, y: axTopY, width: targetWidth, height: visibleFrame.height)
     }
 
-    /// 左パネル自身の AppKit 座標（画面左端・縦長フルハイト）を計算する
     static func computeLeftPanelFrame(
         visibleFrame: CGRect,
-        panelWidth: CGFloat = 328
+        widthMode: PanelWidthMode = .wide
     ) -> CGRect {
-        CGRect(
+        let desired = widthMode == .wide
+            ? max(560, min(760, visibleFrame.width * widthMode.targetRatio))
+            : min(344, visibleFrame.width * 0.35)
+        return CGRect(
             x: visibleFrame.minX,
             y: visibleFrame.minY,
-            width: min(panelWidth, visibleFrame.width * 0.4),
+            width: desired,
             height: visibleFrame.height
         )
     }
@@ -50,13 +50,24 @@ struct WindowMagnetLayout {
 
 @MainActor
 final class WindowMagnetController {
-    func dockLeft(window: NSWindow, width: CGFloat = 328) {
+    func dockLeft(window: NSWindow, widthMode: PanelWidthMode = .wide) {
         guard let screen = window.screen ?? NSScreen.main else { return }
         let frame = WindowMagnetLayout.computeLeftPanelFrame(
             visibleFrame: screen.visibleFrame,
-            panelWidth: width
+            widthMode: widthMode
         )
         window.setFrame(frame, display: true, animate: true)
+    }
+
+    func snapChromeProfileToRight(profileDirectory: String, panelWindow: NSWindow?) -> MagnetOutcome {
+        let chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+        if FileManager.default.isExecutableFile(atPath: chromePath) {
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: chromePath)
+            proc.arguments = ["--profile-directory=\(profileDirectory)"]
+            try? proc.run()
+        }
+        return snapToRight(appName: "Google Chrome", panelWindow: panelWindow)
     }
 
     func snapToRight(appName: String, panelWindow: NSWindow?) -> MagnetOutcome {
@@ -79,7 +90,7 @@ final class WindowMagnetController {
             return .activatedOnly(appName: appName, reason: "画面取得不可")
         }
 
-        let panelWidth = panelWindow?.frame.width ?? 328
+        let panelWidth = panelWindow?.frame.width ?? 680
         let axRect = WindowMagnetLayout.computeRightWindowFrame(
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame,
