@@ -134,19 +134,21 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 328, height: 820),
-            styleMask: [.titled, .closable, .resizable, .utilityWindow, .nonactivatingPanel],
+        let panel = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 336, height: 820),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
         panel.title = "Roundtable Deck"
         panel.titlebarAppearsTransparent = true
-        panel.isFloatingPanel = false
+        panel.appearance = NSAppearance(named: .darkAqua)
+        panel.isReleasedWhenClosed = false
+        panel.collectionBehavior = [.moveToActiveSpace]
         panel.level = .normal
         panel.contentView = NSHostingView(rootView: rootView)
         panel.makeKeyAndOrderFront(nil)
-        magnet.dockLeft(window: panel, width: 328)
+        magnet.dockLeft(window: panel, width: 336)
         self.window = panel
         NSApp.activate(ignoringOtherApps: true)
     }
