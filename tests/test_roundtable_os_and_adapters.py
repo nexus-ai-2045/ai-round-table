@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import sqlite3
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -27,6 +28,7 @@ from roundtable.seat_adapters import (
     DeliveryUnknownError,
     PreflightUnavailableError,
     UsageHint,
+    parse_agy_usage_tsv,
 )
 
 
@@ -198,3 +200,18 @@ def test_create_topic_workspace_and_relay_round(tmp_path: Path) -> None:
     assert relayed["round"] == 2
     assert len(relayed["packets"]) == 2
     assert "外部Git正本を維持" in relayed["packets"][0]["instruction"]
+
+
+def test_parse_agy_usage_tsv_extracts_5h_remaining_and_reset() -> None:
+    sample = (
+        "Gemini Models\tWeekly Limit Remaining\t60%\t2026-12-30T10:46:36Z\n"
+        "Gemini Models\tFive Hour Limit Remaining\t33%\t2026-12-24T18:10:28Z\n"
+        "Claude and GPT models\tWeekly Limit Remaining\t95%\t2026-12-29T06:21:02Z\n"
+    )
+    now = datetime(2026, 12, 24, 16, 0, 0, tzinfo=timezone.utc)
+    usage = parse_agy_usage_tsv(sample, now=now)
+    assert usage is not None
+    assert usage.used_percent == 67
+    assert "33%" in usage.remaining_label
+    assert "2h 10m" in usage.reset_at_label
+    assert usage.source == "agy-cli"

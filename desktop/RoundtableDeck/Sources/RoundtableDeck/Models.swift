@@ -118,6 +118,8 @@ struct SeatThread: Identifiable, Codable, Sendable {
     let updatedAgo: String
     let isSubthread: Bool
     let summary: String
+    var windowHint: String? = nil
+    var threadRef: String? = nil
 }
 
 struct RoundtableSession: Identifiable, Codable, Sendable {

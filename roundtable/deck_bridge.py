@@ -76,24 +76,31 @@ def build_deck_state(
                 inv_by_participant.setdefault(part, []).append(inv)
 
             for seat in exported.get("seats", []):
-                provider = str(seat.get("provider") or "claude")
-                if provider not in _PROVIDER_LABELS:
+                part = str(seat.get("participant") or "").strip().lower()
+                raw_prov = str(seat.get("provider") or "").strip().lower()
+                if part in _PROVIDER_LABELS:
+                    provider = part
+                elif raw_prov in _PROVIDER_LABELS:
+                    provider = raw_prov
+                else:
                     provider = "claude"
-                part = str(seat.get("participant") or provider)
-                invs = inv_by_participant.get(part, [])
+                part_key = str(seat.get("participant") or provider)
+                invs = inv_by_participant.get(part_key, [])
                 latest_state = str(invs[-1].get("state")) if invs else "idle"
                 mapped = _map_state(latest_state)
                 _, default_role = _PROVIDER_LABELS[provider]
                 threads.append({
-                    "id": str(seat.get("id") or f"{slug}-{part}"),
+                    "id": str(seat.get("id") or f"{slug}-{part_key}"),
                     "provider": provider,
                     "role": default_role,
-                    "title": str(seat.get("title") or part),
+                    "title": str(seat.get("title") or part_key),
                     "repoName": root.name,
                     "status": mapped,
                     "updatedAgo": f"R{exported['topic'].get('round') or 1}",
                     "isSubthread": False,
                     "summary": f"状態: {latest_state} / transport: {seat.get('transport') or 'manual'}",
+                    "windowHint": seat.get("window_hint") or seat.get("title") or root.name,
+                    "threadRef": seat.get("conversation_id") or seat.get("thread_ref"),
                 })
 
             has_unknown = any(t["status"] == "waitingHuman" for t in threads)

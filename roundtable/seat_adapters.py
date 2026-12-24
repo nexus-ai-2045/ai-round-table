@@ -9,6 +9,9 @@ from __future__ import annotations
 import re
 import shutil
 import sqlite3
+import subprocess
+import threading
+import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -80,13 +83,117 @@ class _BaseLocalAdapter:
         )
 
 
+def parse_agy_usage_tsv(output: str, *, now: datetime | None = None) -> UsageHint | None:
+    """`agy usage` の TSV 出力から最も制約の厳しい Gemini 残量枠を抽出する。"""
+    candidates: list[tuple[int, int, str, str]] = []  # (priority, remaining_pct, label, reset_iso)
+    for raw_line in (output or "").splitlines():
+        parts = [p.strip() for p in raw_line.split("\t")]
+        if len(parts) < 3:
+            continue
+        group, window_name, pct_raw = parts[0], parts[1], parts[2]
+        reset_iso = parts[3] if len(parts) >= 4 else ""
+        if "gemini" not in group.lower():
+            continue
+        m = re.search(r"(\d+)\s*%", pct_raw)
+        if not m:
+            continue
+        remaining = max(0, min(100, int(m.group(1))))
+        is_5h = "five hour" in window_name.lower() or "5h" in window_name.lower()
+        priority = 0 if is_5h else 1
+        tag = "5h" if is_5h else "週"
+        candidates.append((priority, remaining, f"残 {remaining}% ({tag})", reset_iso))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda x: (x[0], x[1]))
+    _, remaining, rem_label, reset_iso = candidates[0]
+    used_pct = max(0, min(100, 100 - remaining))
+
+    reset_label = "--"
+    if reset_iso:
+        try:
+            ref_now = now or datetime.now(timezone.utc)
+            dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
+            diff_sec = int((dt - ref_now).total_seconds())
+            if diff_sec <= 0:
+                reset_label = "まもなく"
+            elif diff_sec < 3600:
+                reset_label = f"あと {max(1, diff_sec // 60)}m"
+            elif diff_sec < 86400:
+                reset_label = f"あと {diff_sec // 3600}h {(diff_sec % 3600) // 60}m"
+            else:
+                reset_label = f"あと {diff_sec // 86400}d"
+        except ValueError:
+            reset_label = reset_iso[:10]
+
+    return UsageHint(
+        provider="antigravity",
+        used_percent=used_pct,
+        remaining_label=rem_label,
+        reset_at_label=reset_label,
+        source="agy-cli",
+    )
+
+
 class AntigravitySeatAdapter(_BaseLocalAdapter):
     provider = "antigravity"
     tier = 1
     capabilities = frozenset({"list_seats", "send", "poll", "collect", "usage"})
 
-    def __init__(self, endpoint: str = "http://127.0.0.1:42424") -> None:
+    def __init__(
+        self,
+        endpoint: str = "http://127.0.0.1:42424",
+        agy_bin: str | None = None,
+        cache_ttl_seconds: float = 60.0,
+    ) -> None:
         self.endpoint = endpoint
+        self._agy_bin = agy_bin
+        self._cache_ttl = cache_ttl_seconds
+        self._lock = threading.Lock()
+        self._cached_usage: UsageHint | None = None
+        self._cached_at: float = 0.0
+        self._refreshing: bool = False
+
+    def _refresh_usage_async(self, binary: str) -> None:
+        def _worker() -> None:
+            parsed: UsageHint | None = None
+            try:
+                proc = subprocess.run(
+                    [binary, "usage"],
+                    capture_output=True,
+                    text=True,
+                    timeout=5.0,
+                )
+                if proc.returncode == 0:
+                    parsed = parse_agy_usage_tsv(proc.stdout)
+            except (OSError, subprocess.SubprocessError):
+                parsed = None
+            with self._lock:
+                if parsed is not None:
+                    self._cached_usage = parsed
+                self._cached_at = time.monotonic()
+                self._refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
+    def usage_status(self) -> UsageHint:
+        binary = self._agy_bin or shutil.which("agy") or str(Path.home() / ".local" / "bin" / "agy")
+        if not Path(binary).exists():
+            return super().usage_status()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cached_usage
+            stale = (now - self._cached_at) >= self._cache_ttl or self._cached_at == 0.0
+            if stale and not self._refreshing:
+                self._refreshing = True
+                self._refresh_usage_async(binary)
+        return cached if cached is not None else UsageHint(
+            provider=self.provider,
+            used_percent=None,
+            remaining_label="計測中...",
+            reset_at_label="--",
+            source="agy-cli-pending",
+        )
 
     def health(self) -> AdapterHealth:
         app_exists = Path("/Applications/Antigravity.app").exists()

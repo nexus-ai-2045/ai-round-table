@@ -37,7 +37,18 @@ struct DeckRootView: View {
     private let bgCard = Color(red: 0.16, green: 0.168, blue: 0.19)
     private let borderSubtle = Color.white.opacity(0.08)
 
-    private let origamiProviders: [AIProvider] = [.antigravity, .claude, .codex, .cursor, .grok, .chrome]
+    private var activeTopicProviders: [AIProvider] {
+        guard let session = state.activeSession else { return [] }
+        var seen: Set<AIProvider> = []
+        var ordered: [AIProvider] = []
+        for thread in session.threads {
+            if !seen.contains(thread.provider) {
+                seen.insert(thread.provider)
+                ordered.append(thread.provider)
+            }
+        }
+        return ordered
+    }
 
     var filteredThreads: [SeatThread] {
         guard let session = state.activeSession else { return [] }
@@ -301,16 +312,12 @@ struct DeckRootView: View {
         HStack(spacing: 6) {
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 5) {
-                    ForEach(origamiProviders, id: \.self) { provider in
+                    ForEach(activeTopicProviders, id: \.self) { provider in
                         let isRightActive = state.activeRightProvider == provider
                         let isRunning = state.activeSession?.threads.contains(where: { $0.provider == provider && $0.status == .running }) ?? false
                         Button {
                             viewModel.state.activeRightProvider = provider
-                            if provider == .chrome {
-                                onSnapChromeProfile?(state.selectedChromeProfile)
-                            } else {
-                                onSnapProvider?(provider)
-                            }
+                            onSnapProvider?(provider)
                         } label: {
                             HStack(spacing: 4) {
                                 Image(systemName: provider.sfSymbol)

@@ -192,7 +192,15 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             viewModel: viewModel,
             onSnapProvider: { [weak self] provider in
                 guard let self else { return }
-                let outcome = self.magnet.snapToRight(appName: provider.macAppName, panelWindow: self.window)
+                let seatHints = (viewModel.state.activeSession?.threads ?? [])
+                    .filter { $0.provider == provider }
+                    .compactMap { $0.windowHint ?? $0.repoName }
+                let hints = seatHints + (viewModel.state.activeSession?.repos ?? []) + [viewModel.state.activeSession?.title ?? ""]
+                let outcome = self.magnet.snapToRight(
+                    appName: provider.macAppName,
+                    panelWindow: self.window,
+                    preferredTitleHints: hints
+                )
                 viewModel.state.magnetStatusText = outcome.statusMessage
                 print("[WindowMagnet] \(outcome.statusMessage)")
             },

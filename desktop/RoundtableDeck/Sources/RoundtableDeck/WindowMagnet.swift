@@ -103,7 +103,11 @@ final class WindowMagnetController {
         return snapToRight(appName: "Google Chrome", panelWindow: panelWindow)
     }
 
-    func snapToRight(appName: String, panelWindow: NSWindow?) -> MagnetOutcome {
+    func snapToRight(
+        appName: String,
+        panelWindow: NSWindow?,
+        preferredTitleHints: [String] = []
+    ) -> MagnetOutcome {
         let running = NSWorkspace.shared.runningApplications.first { app in
             (app.localizedName?.caseInsensitiveCompare(appName) == .orderedSame) ||
             (app.bundleURL?.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(appName) == .orderedSame)
@@ -131,23 +135,63 @@ final class WindowMagnetController {
         )
 
         let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
-        var focusedWindowRef: CFTypeRef?
-        let focusResult = AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef)
+        var windowsRef: CFTypeRef?
+        let allWindows: [AXUIElement] = (
+            AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success
+            ? (windowsRef as? [AXUIElement]) ?? []
+            : []
+        )
 
+        let hints = preferredTitleHints.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
         var windowElement: AXUIElement?
-        if focusResult == .success, let ref = focusedWindowRef {
-            windowElement = (ref as! AXUIElement)
-        } else {
-            var windowsRef: CFTypeRef?
-            if AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success,
-               let list = windowsRef as? [AXUIElement],
-               let first = list.first {
-                windowElement = first
+
+        if !hints.isEmpty {
+            windowElement = allWindows.first { win in
+                var titleRef: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(win, kAXTitleAttribute as CFString, &titleRef) == .success,
+                      let title = (titleRef as? String)?.lowercased() else { return false }
+                return hints.contains { title.contains($0) }
+            }
+        }
+
+        if windowElement == nil {
+            var focusedWindowRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
+               let ref = focusedWindowRef {
+                windowElement = (ref as! AXUIElement)
+            } else {
+                windowElement = allWindows.first
             }
         }
 
         guard let targetWindow = windowElement else {
             return .activatedOnly(appName: appName, reason: "対象ウィンドウなし")
+        }
+
+        // 最小化されていれば復元し、選んだウィンドウを最前面へ持ち上げる
+        var minRef: CFTypeRef?
+        if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minRef) == .success,
+           let isMin = minRef as? Bool, isMin {
+            AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        }
+        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
+
+        // フルスクリーン（緑ボタン最大化）中は位置/サイズ変更が無視されるため、先に解除する
+        let fullScreenAttr = "AXFullScreen" as CFString
+        var fsValue: CFTypeRef?
+        if AXUIElementCopyAttributeValue(targetWindow, fullScreenAttr, &fsValue) == .success,
+           let isFullScreen = fsValue as? Bool, isFullScreen {
+            AXUIElementSetAttributeValue(targetWindow, fullScreenAttr, kCFBooleanFalse)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
+                var delayedOrigin = axRect.origin
+                var delayedSize = axRect.size
+                if let pVal = AXValueCreate(.cgPoint, &delayedOrigin),
+                   let sVal = AXValueCreate(.cgSize, &delayedSize) {
+                    AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, pVal)
+                    AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sVal)
+                }
+            }
+            return .snapped(appName: "\(appName)（フルスクリーン解除）", frame: axRect)
         }
 
         var origin = axRect.origin
@@ -156,6 +200,15 @@ final class WindowMagnetController {
            let sizeValue = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, posValue)
             AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sizeValue)
+            // Hummingbird 教訓: 実際に移動できたか AXPosition を読み戻して確認する
+            var actualRef: CFTypeRef?
+            var actualPos = CGPoint.zero
+            if AXUIElementCopyAttributeValue(targetWindow, kAXPositionAttribute as CFString, &actualRef) == .success,
+               let aRef = actualRef,
+               AXValueGetValue(aRef as! AXValue, .cgPoint, &actualPos),
+               abs(actualPos.x - axRect.origin.x) > 80 {
+                return .activatedOnly(appName: appName, reason: "座標未反映(x=\(Int(actualPos.x)))")
+            }
             return .snapped(appName: appName, frame: axRect)
         }
 
