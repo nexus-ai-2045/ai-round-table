@@ -2,6 +2,39 @@ import AppKit
 import ApplicationServices
 import Foundation
 
+struct ChromeProfileInfo: Identifiable, Equatable, Sendable {
+    let directory: String
+    let displayName: String
+    var id: String { directory }
+}
+
+enum ChromeProfileDiscovery {
+    static func loadLocalProfiles(localStateURL: URL? = nil) -> [ChromeProfileInfo] {
+        let url = localStateURL ?? FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/Google/Chrome/Local State")
+        guard let data = try? Data(contentsOf: url),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let profile = root["profile"] as? [String: Any],
+              let infoCache = profile["info_cache"] as? [String: Any] else {
+            return [ChromeProfileInfo(directory: "Default", displayName: "Default")]
+        }
+
+        var items: [ChromeProfileInfo] = []
+        for (dir, raw) in infoCache {
+            if let dict = raw as? [String: Any] {
+                let name = (dict["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                items.append(ChromeProfileInfo(directory: dir, displayName: (name?.isEmpty == false ? name! : dir)))
+            }
+        }
+        items.sort {
+            if $0.directory == "Default" { return true }
+            if $1.directory == "Default" { return false }
+            return $0.displayName.localizedCaseInsensitiveCompare($1.displayName) == .orderedAscending
+        }
+        return items.isEmpty ? [ChromeProfileInfo(directory: "Default", displayName: "Default")] : items
+    }
+}
+
 enum MagnetOutcome: Equatable, Sendable {
     case snapped(appName: String, frame: CGRect)
     case activatedOnly(appName: String, reason: String)

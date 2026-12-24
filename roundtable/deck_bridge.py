@@ -21,6 +21,8 @@ from .neku_mode import build_role_packets, check_ael_spec
 from .read_model import export_topic
 from .roundtable_os import (
     adopt_spec,
+    build_relay_packets,
+    create_topic_workspace,
     prepare_worktree_handoff,
     record_learning,
     summarize_topic_os_state,
@@ -288,6 +290,35 @@ def make_handler(
         def do_POST(self) -> None:
             payload = self._read_json_body()
             if payload is None:
+                return
+
+            if self.path == "/api/topics":
+                try:
+                    created = create_topic_workspace(
+                        root,
+                        slug=str(payload.get("slug") or ""),
+                        title=str(payload.get("title") or ""),
+                        repos=payload.get("repos") or [root.name],
+                        providers=payload.get("providers") or ["antigravity", "claude", "codex", "grok"],
+                    )
+                    self._send_json(200, {"ok": True, "topic": created})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            if self.path == "/api/relay-round":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    relayed = build_relay_packets(
+                        root,
+                        slug,
+                        focus_prompt=str(payload.get("focusPrompt") or ""),
+                        target_providers=[str(p) for p in (payload.get("providers") or [])],
+                        quoted_opinions=payload.get("quotedOpinions") or [],
+                    )
+                    self._send_json(200, {"ok": True, "relay": relayed})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
                 return
 
             if self.path == "/api/dispatch":

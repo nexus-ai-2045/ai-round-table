@@ -6,9 +6,17 @@ final class DeckViewModel: ObservableObject {
     @Published var state: DeckState
     @Published var promptText: String = ""
     @Published var selectedMode: PStackMode = .design
+    @Published var chromeProfiles: [ChromeProfileInfo]
+    @Published var showNewTopicSheet: Bool = false
+    @Published var newTopicTitle: String = ""
+    @Published var newTopicRepos: String = "ai-round-table, nexus_ai"
+    @Published var showAdoptForm: Bool = false
+    @Published var adoptSpecText: String = ""
+    @Published var adoptReasonText: String = ""
 
-    init(state: DeckState) {
+    init(state: DeckState, chromeProfiles: [ChromeProfileInfo] = ChromeProfileDiscovery.loadLocalProfiles()) {
         self.state = state
+        self.chromeProfiles = chromeProfiles
     }
 }
 
@@ -18,6 +26,9 @@ struct DeckRootView: View {
     var onSnapChromeProfile: ((String) -> Void)?
     var onToggleWidthMode: ((PanelWidthMode) -> Void)?
     var onDispatchPrompt: ((String, PStackMode) -> Void)?
+    var onCreateTopic: ((String, [String]) -> Void)?
+    var onAdoptSpec: ((String, String) -> Void)?
+    var onRelayRound: ((String) -> Void)?
 
     private var state: DeckState { viewModel.state }
 
@@ -27,7 +38,6 @@ struct DeckRootView: View {
     private let borderSubtle = Color.white.opacity(0.08)
 
     private let origamiProviders: [AIProvider] = [.antigravity, .claude, .codex, .cursor, .grok, .chrome]
-    private let chromeProfiles = ["Default", "Profile 1", "Profile 2", "Profile 3"]
 
     var filteredThreads: [SeatThread] {
         guard let session = state.activeSession else { return [] }
@@ -129,12 +139,58 @@ struct DeckRootView: View {
                     .font(.system(size: 10.5, weight: .semibold))
                     .foregroundColor(.white.opacity(0.55))
                 Spacer()
+                Button {
+                    viewModel.showNewTopicSheet.toggle()
+                } label: {
+                    Image(systemName: "plus")
+                        .font(.system(size: 10, weight: .bold))
+                        .foregroundColor(.white.opacity(0.8))
+                        .frame(width: 20, height: 20)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                }
+                .buttonStyle(.plain)
+                .help("新しい話題セッションを作成")
                 Text("\(state.sessions.count)")
                     .font(.system(size: 10, design: .monospaced))
                     .foregroundColor(.white.opacity(0.45))
             }
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
+
+            if viewModel.showNewTopicSheet {
+                VStack(alignment: .leading, spacing: 5) {
+                    TextField("話題名（例: 認証設計）", text: $viewModel.newTopicTitle)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10.5))
+                        .padding(5)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    TextField("対象リポ（カンマ区切り）", text: $viewModel.newTopicRepos)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10))
+                        .padding(5)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    HStack {
+                        Button("作成") {
+                            let t = viewModel.newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !t.isEmpty else { return }
+                            let repos = viewModel.newTopicRepos.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+                            onCreateTopic?(t, repos)
+                            viewModel.newTopicTitle = ""
+                            viewModel.showNewTopicSheet = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.mini)
+                        Button("閉じる") { viewModel.showNewTopicSheet = false }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                    }
+                }
+                .padding(8)
+                .background(Color.white.opacity(0.04))
+            }
 
             Divider().background(borderSubtle)
 
@@ -284,18 +340,19 @@ struct DeckRootView: View {
             }
 
             Menu {
-                ForEach(chromeProfiles, id: \.self) { prof in
-                    Button("Chrome: \(prof)") {
-                        viewModel.state.selectedChromeProfile = prof
+                ForEach(viewModel.chromeProfiles) { prof in
+                    Button("Chrome: \(prof.displayName)") {
+                        viewModel.state.selectedChromeProfile = prof.directory
                         viewModel.state.activeRightProvider = .chrome
-                        onSnapChromeProfile?(prof)
+                        onSnapChromeProfile?(prof.directory)
                     }
                 }
             } label: {
+                let currentName = viewModel.chromeProfiles.first(where: { $0.directory == state.selectedChromeProfile })?.displayName ?? state.selectedChromeProfile
                 HStack(spacing: 3) {
                     Image(systemName: "person.crop.circle")
                         .font(.system(size: 10))
-                    Text(state.selectedChromeProfile)
+                    Text(currentName)
                         .font(.system(size: 10, weight: .medium))
                         .lineLimit(1)
                         .fixedSize(horizontal: true, vertical: false)
@@ -412,13 +469,52 @@ struct DeckRootView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             HStack(spacing: 8) {
-                Button("案を比較・採用 → Spec vN 確定") {}
-                    .buttonStyle(.borderedProminent)
-                    .tint(.orange)
-                    .controlSize(.small)
-                Button("追加で詰める") {}
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
+                Button("案を比較・採用 → Spec vN 確定") {
+                    viewModel.showAdoptForm.toggle()
+                }
+                .buttonStyle(.borderedProminent)
+                .tint(.orange)
+                .controlSize(.small)
+                Button("追加で詰める（引用リレー）") {
+                    onRelayRound?(reason)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if viewModel.showAdoptForm {
+                VStack(alignment: .leading, spacing: 6) {
+                    TextField("採用する設計仕様（Spec）の要点...", text: $viewModel.adoptSpecText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .padding(6)
+                        .background(Color.black.opacity(0.28))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    TextField("人間が採用する理由（ADR記録用）...", text: $viewModel.adoptReasonText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .padding(6)
+                        .background(Color.black.opacity(0.28))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                    HStack {
+                        Button("裁定を確定して保存") {
+                            let spec = viewModel.adoptSpecText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            let why = viewModel.adoptReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !spec.isEmpty, !why.isEmpty else { return }
+                            onAdoptSpec?(spec, why)
+                            viewModel.adoptSpecText = ""
+                            viewModel.adoptReasonText = ""
+                            viewModel.showAdoptForm = false
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.green)
+                        .controlSize(.small)
+                        Button("キャンセル") { viewModel.showAdoptForm = false }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                    }
+                }
+                .padding(.top, 4)
             }
         }
         .padding(11)

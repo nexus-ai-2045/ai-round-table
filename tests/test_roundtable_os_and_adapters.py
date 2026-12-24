@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -10,6 +11,8 @@ from roundtable.mcp_bridge import (
 )
 from roundtable.roundtable_os import (
     adopt_spec,
+    build_relay_packets,
+    create_topic_workspace,
     prepare_worktree_handoff,
     record_evaluation,
     record_impl_result,
@@ -20,6 +23,7 @@ from roundtable.roundtable_os import (
 from roundtable.seat_adapters import (
     AdapterHealth,
     AdapterRegistry,
+    CodexSeatAdapter,
     DeliveryUnknownError,
     PreflightUnavailableError,
     UsageHint,
@@ -149,3 +153,48 @@ def test_mcp_bridges_fail_open() -> None:
     sqlew = SqlewSyncBridge(endpoint=None)
     sync = sqlew.sync_decision({"id": "adopt-1", "spec_version": "v1"})
     assert sync["sqlew_sync_status"] == "pending"
+
+
+def test_codex_sqlite_usage_probe_reads_readonly(tmp_path: Path) -> None:
+    db = tmp_path / "logs_2.sqlite"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER, target TEXT, feedback_log_body TEXT)")
+    conn.execute(
+        "INSERT INTO logs (ts, target, feedback_log_body) VALUES (?, ?, ?)",
+        (
+            1700000000,
+            "codex_core::codex",
+            "post sampling token usage total_usage_tokens=90000 estimated_token_count=Some(75000) auto_compact_limit=200000 token_limit_reached=false needs_follow_up=false",
+        ),
+    )
+    conn.commit()
+    conn.close()
+
+    adapter = CodexSeatAdapter(logs_db_path=db)
+    usage = adapter.usage_status()
+    assert usage.used_percent == 38
+    assert usage.source == "codex-sqlite"
+    assert "125k" in usage.remaining_label
+
+
+def test_create_topic_workspace_and_relay_round(tmp_path: Path) -> None:
+    created = create_topic_workspace(
+        tmp_path,
+        slug="multi-repo-topic",
+        title="複数リポ設計議論",
+        repos=["ai-round-table", "nexus_ai"],
+        providers=["antigravity", "claude", "codex"],
+    )
+    assert created["slug"] == "multi-repo-topic"
+    assert (tmp_path / "minutes" / "multi-repo-topic" / "seats.json").exists()
+
+    relayed = build_relay_packets(
+        tmp_path,
+        "multi-repo-topic",
+        focus_prompt="ClaudeとCodexの差分を1つに絞って",
+        target_providers=["claude", "codex"],
+        quoted_opinions=[{"provider": "claude", "summary": "外部Git正本を維持"}],
+    )
+    assert relayed["round"] == 2
+    assert len(relayed["packets"]) == 2
+    assert "外部Git正本を維持" in relayed["packets"][0]["instruction"]

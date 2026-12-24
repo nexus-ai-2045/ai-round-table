@@ -37,6 +37,20 @@ struct BridgeHandoffPayload: Codable, Sendable {
     let acceptanceCriteria: [String]
 }
 
+struct BridgeCreateTopicPayload: Codable, Sendable {
+    let slug: String
+    let title: String
+    let repos: [String]
+    let providers: [String]
+}
+
+struct BridgeRelayRoundPayload: Codable, Sendable {
+    let topicSlug: String
+    let focusPrompt: String
+    let providers: [String]
+    let quotedOpinions: [[String: String]]
+}
+
 struct BridgeSimpleResult: Codable, Sendable {
     let ok: Bool
 }

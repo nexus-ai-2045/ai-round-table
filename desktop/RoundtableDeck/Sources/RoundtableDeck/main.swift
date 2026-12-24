@@ -134,12 +134,30 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
                 acceptanceCriteria: ["pytest green", "ael check"]
             )
         )
-        guard adoptOK && learnOK && handoffOK else {
-            fputs("BRIDGE_E2E_FAIL: adopt=\(adoptOK) learn=\(learnOK) handoff=\(handoffOK)\n", stderr)
+        let relayOK = await client.postSimple(
+            path: "api/relay-round",
+            payload: BridgeRelayRoundPayload(
+                topicSlug: slug,
+                focusPrompt: "ClaudeとCodexの設計差分を1案に統合して",
+                providers: ["claude", "codex"],
+                quotedOpinions: [["provider": "claude", "summary": "外部Git正本を維持"]]
+            )
+        )
+        let topicOK = await client.postSimple(
+            path: "api/topics",
+            payload: BridgeCreateTopicPayload(
+                slug: "e2e-created-topic",
+                title: "E2E新規話題",
+                repos: ["ai-round-table", "nexus_ai"],
+                providers: ["antigravity", "claude", "codex"]
+            )
+        )
+        guard adoptOK && learnOK && handoffOK && relayOK && topicOK else {
+            fputs("BRIDGE_E2E_FAIL: adopt=\(adoptOK) learn=\(learnOK) handoff=\(handoffOK) relay=\(relayOK) topic=\(topicOK)\n", stderr)
             sem.signal()
             return
         }
-        print("BRIDGE_E2E_PASSED: slug=\(slug) adapters=\(adapters.adapters.count) dispatch/adopt/learn/handoff=ALL_OK")
+        print("BRIDGE_E2E_PASSED: slug=\(slug) adapters=\(adapters.adapters.count) all_endpoints=ALL_OK")
         box.code = 0
         sem.signal()
     }
@@ -149,11 +167,13 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
 }
 
 @MainActor
-final class DeckAppDelegate: NSObject, NSApplicationDelegate {
+final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     let config: CLIConfig
     let magnet = WindowMagnetController()
     let bridge: BridgeClient
     var window: NSWindow?
+    var activeViewModel: DeckViewModel?
+    private var resizeDebounceWorkItem: DispatchWorkItem?
 
     init(config: CLIConfig) {
         self.config = config
@@ -167,6 +187,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         let viewModel = DeckViewModel(state: DeckState.fixture(config.fixtureName))
+        self.activeViewModel = viewModel
         let rootView = DeckRootView(
             viewModel: viewModel,
             onSnapProvider: { [weak self] provider in
@@ -203,6 +224,50 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
                     }
                     print("[Bridge] dispatch ok=\(res.ok) msg=\(res.message)")
                 }
+            },
+            onCreateTopic: { [weak self] title, repos in
+                guard let self else { return }
+                let slug = title.lowercased().map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" }
+                    .reduce(into: "") { $0.append($1) }
+                    .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+                let safeSlug = slug.isEmpty ? "topic-\(Int(Date().timeIntervalSince1970))" : slug
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/topics",
+                        payload: BridgeCreateTopicPayload(slug: safeSlug, title: title, repos: repos, providers: ["antigravity", "claude", "codex", "grok"])
+                    )
+                    if ok, let live = await self.bridge.fetchState(), !live.sessions.isEmpty {
+                        viewModel.state = live
+                        viewModel.state.magnetStatusText = "新規話題を作成: \(title)"
+                    } else {
+                        viewModel.state.magnetStatusText = ok ? "新規話題を作成しました" : "ブリッジ未接続のためローカル待機"
+                    }
+                }
+            },
+            onAdoptSpec: { [weak self] specText, reason in
+                guard let self else { return }
+                Task { @MainActor in
+                    let slug = viewModel.state.activeSession?.slug ?? "default"
+                    let ok = await self.bridge.postSimple(
+                        path: "api/adopt",
+                        payload: BridgeAdoptPayload(topicSlug: slug, text: specText, reason: reason, rejectedAlternatives: [], constraints: [])
+                    )
+                    viewModel.state.magnetStatusText = ok ? "Spec を採用確定しました" : "採用保存失敗（ブリッジ未接続）"
+                }
+            },
+            onRelayRound: { [weak self] focusPrompt in
+                guard let self else { return }
+                Task { @MainActor in
+                    let slug = viewModel.state.activeSession?.slug ?? "default"
+                    let quotes = (viewModel.state.activeSession?.threads ?? []).prefix(3).map {
+                        ["provider": $0.provider.rawValue, "summary": $0.summary]
+                    }
+                    let ok = await self.bridge.postSimple(
+                        path: "api/relay-round",
+                        payload: BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: ["claude", "codex", "grok"], quotedOpinions: quotes)
+                    )
+                    viewModel.state.magnetStatusText = ok ? "次ラウンド引用リレーを準備しました" : "引用リレー失敗（ブリッジ未接続）"
+                }
             }
         )
 
@@ -233,11 +298,26 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate {
         panel.isReleasedWhenClosed = false
         panel.collectionBehavior = [.moveToActiveSpace]
         panel.level = .normal
+        panel.delegate = self
         panel.contentView = NSHostingView(rootView: rootView)
         panel.makeKeyAndOrderFront(nil)
         magnet.dockLeft(window: panel, widthMode: viewModel.state.widthMode)
         self.window = panel
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func windowDidResize(_ notification: Notification) {
+        resizeDebounceWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, let vm = self.activeViewModel else { return }
+                let prov = vm.state.activeRightProvider
+                let outcome = self.magnet.snapToRight(appName: prov.macAppName, panelWindow: self.window)
+                vm.state.magnetStatusText = outcome.statusMessage
+            }
+        }
+        resizeDebounceWorkItem = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: work)
     }
 
     private func renderSnapshotAndExit(fixture: String, outPath: String) {

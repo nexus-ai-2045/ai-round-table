@@ -317,3 +317,108 @@ def summarize_topic_os_state(root: Path, slug: str) -> dict[str, Any]:
         "queued_learning_count": queued_learning,
         "stale_results_count": stale_count,
     }
+
+
+def create_topic_workspace(
+    root: Path,
+    *,
+    slug: str,
+    title: str,
+    repos: list[str] | None = None,
+    providers: list[str] | None = None,
+) -> dict[str, Any]:
+    """外部 Git ROOT に新規議題ディレクトリと初期 SSOT ファイルを原子的作成する。"""
+    clean_slug = slug.strip()
+    if not clean_slug or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in clean_slug):
+        raise ValueError("invalid slug")
+    clean_title = title.strip() or clean_slug
+    tdir = topic_dir(root, clean_slug)
+    if (tdir / "journal.json").exists():
+        raise ValueError(f"topic already exists: {clean_slug}")
+
+    tdir.mkdir(parents=True, exist_ok=True)
+    seat_providers = providers or ["antigravity", "claude", "codex", "grok"]
+    repo_list = [r.strip() for r in (repos or [root.name]) if r.strip()]
+
+    seats_data = {
+        p: {
+            "participant": p,
+            "title": f"{p} 席 ({clean_title})",
+            "transport": "manual-tier3",
+            "repos": repo_list,
+        }
+        for p in seat_providers
+    }
+    journal_data = {
+        "round": 1,
+        "title": clean_title,
+        "repos": repo_list,
+        "invocations": {},
+        "human_actions": [],
+    }
+    minutes_md = (
+        f"# {clean_title}\n\n"
+        f"- Slug: `{clean_slug}`\n"
+        f"- Repos: {', '.join(repo_list)}\n"
+        f"- Created At: `{_now_iso()}`\n"
+    )
+    atomic_write(tdir / "seats.json", json.dumps(seats_data, ensure_ascii=False, indent=2) + "\n")
+    atomic_write(tdir / "journal.json", json.dumps(journal_data, ensure_ascii=False, indent=2) + "\n")
+    atomic_write(tdir / "minutes.md", minutes_md)
+    return {"slug": clean_slug, "title": clean_title, "repos": repo_list, "providers": seat_providers}
+
+
+def build_relay_packets(
+    root: Path,
+    slug: str,
+    *,
+    focus_prompt: str,
+    target_providers: list[str],
+    quoted_opinions: list[dict[str, str]] | None = None,
+) -> dict[str, Any]:
+    """前回回答の引用と論点フォーカスを束ねて次ラウンド（引用リレー）を記録・生成する。"""
+    if not focus_prompt.strip():
+        raise ValueError("focus_prompt is required")
+    if not target_providers:
+        raise ValueError("target_providers must not be empty")
+
+    quotes = quoted_opinions or []
+    quote_block = "\n".join(
+        f"> [{q.get('provider', 'seat')}] {q.get('summary', '').strip()}"
+        for q in quotes
+        if q.get("summary", "").strip()
+    )
+
+    def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
+        next_round = int(journal.get("round") or 1) + 1
+        journal["round"] = next_round
+        action_id = _new_action_id("relay")
+        at = _now_iso()
+
+        packets = []
+        for prov in target_providers:
+            instruction = (
+                f"[Round {next_round} 引用リレー / {prov}]\n"
+                f"以下の他席の要点を踏まえ、相違点・リスク・改善案に絞って回答してください。\n"
+                + (f"\n{quote_block}\n" if quote_block else "")
+                + f"\n## 座長からの追加論点\n{focus_prompt.strip()}\n"
+            )
+            packets.append({"provider": prov, "round": next_round, "instruction": instruction})
+
+        record = {
+            "id": action_id,
+            "action": "workspace.relay_round",
+            "round": next_round,
+            "focus_prompt": focus_prompt.strip(),
+            "target_providers": list(target_providers),
+            "quoted_count": len(quotes),
+            "at": at,
+        }
+        journal["human_actions"].append(record)
+
+        relay_path = tdir / "scratch" / f"relay_round_{next_round}.json"
+        relay_path.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write(relay_path, json.dumps({"round": next_round, "packets": packets}, ensure_ascii=False, indent=2) + "\n")
+        return {"round": next_round, "action": record, "packets": packets}
+
+    return _update_journal(root, slug, _mutate)

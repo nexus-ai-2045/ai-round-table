@@ -6,7 +6,9 @@ v2.0 設計書 §5.2 準拠:
 """
 from __future__ import annotations
 
+import re
 import shutil
+import sqlite3
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
@@ -145,12 +147,61 @@ class CodexSeatAdapter(_BaseLocalAdapter):
     tier = 1
     capabilities = frozenset({"list_seats", "send", "poll", "collect", "usage", "worktree"})
 
+    _USAGE_RE = re.compile(
+        r"post sampling token usage .*?"
+        r"estimated_token_count=Some\((?P<estimated>\d+)\)\s+"
+        r"auto_compact_limit=(?P<limit>\d+)"
+    )
+
+    def __init__(self, logs_db_path: Path | None = None) -> None:
+        self._logs_db_path = logs_db_path or (Path.home() / ".codex" / "logs_2.sqlite")
+
     def health(self) -> AdapterHealth:
         cli_exists = shutil.which("codex") is not None
         app_exists = Path("/Applications/ChatGPT.app").exists()
         if cli_exists or app_exists:
             return AdapterHealth(self.provider, self.tier, True, "codex-queue", "codex-queue 利用可能")
         return AdapterHealth(self.provider, self.tier, False, "codex-queue", "Codex / ChatGPT 未検出")
+
+    def usage_status(self) -> UsageHint:
+        if not self._logs_db_path.exists():
+            return super().usage_status()
+        try:
+            conn = sqlite3.connect(f"file:{self._logs_db_path}?mode=ro", uri=True, timeout=0.2)
+            try:
+                rows = conn.execute(
+                    """
+                    SELECT feedback_log_body
+                    FROM logs
+                    WHERE target = 'codex_core::codex'
+                      AND feedback_log_body LIKE '%post sampling token usage%'
+                    ORDER BY ts DESC, id DESC
+                    LIMIT 30
+                    """
+                ).fetchall()
+            finally:
+                conn.close()
+        except sqlite3.Error:
+            return super().usage_status()
+
+        for (body,) in rows:
+            m = self._USAGE_RE.search(body or "")
+            if not m:
+                continue
+            estimated = int(m.group("estimated"))
+            limit = int(m.group("limit"))
+            if limit <= 0:
+                continue
+            pct = max(0, min(100, round((estimated / limit) * 100)))
+            left_k = max(0, (limit - estimated) // 1000)
+            return UsageHint(
+                provider=self.provider,
+                used_percent=pct,
+                remaining_label=f"残 ~{left_k}k tok",
+                reset_at_label="auto-compact",
+                source="codex-sqlite",
+            )
+        return super().usage_status()
 
     def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
         h = self.health()
