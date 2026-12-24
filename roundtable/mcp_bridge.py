@@ -1,4 +1,4 @@
-"""外部知識基盤 (nexus-memory-graph) / 設計意図メモリ (sqlew) / Kanary 音声起票ブリッジ。
+"""外部知識基盤 (nexus-memory-graph) / 設計意図メモリ (sqlew) ブリッジ。
 
 設計原則:
 - 二重実装禁止: 外部知識収集・連想グラフは nexus-memory-graph 側へ委譲し、こちらからは読取りのみ
@@ -113,28 +113,3 @@ class SqlewSyncBridge:
         except (OSError, urllib.error.URLError, TimeoutError) as exc:
             return {"sqlew_sync_status": "pending", "detail": f"sqlew 未接続のため pending ({type(exc).__name__})"}
         return {"sqlew_sync_status": "pending", "detail": "sqlew 応答エラーのため pending"}
-
-
-def draft_topic_from_kanary_json(kanary_payload: dict[str, Any]) -> dict[str, Any]:
-    """Kanary CLI (`kanary recordings show <id>`) の JSON から 1 議題ドラフトを生成する。"""
-    meta = kanary_payload.get("metadata") if isinstance(kanary_payload.get("metadata"), dict) else {}
-    title = str(meta.get("title") or "音声起票トピック").strip()
-    transcript = kanary_payload.get("transcript") if isinstance(kanary_payload.get("transcript"), dict) else {}
-    segments = transcript.get("segments") if isinstance(transcript.get("segments"), list) else []
-
-    lines: list[str] = []
-    for seg in segments[:40]:
-        if not isinstance(seg, dict):
-            continue
-        text = str(seg.get("text") or "").strip()
-        if text:
-            speaker = str(seg.get("track") or "speaker")
-            lines.append(f"- [{speaker}] {text}")
-
-    return {
-        "title": title,
-        "source": "kanary-voice",
-        "recording_id": str(meta.get("id") or ""),
-        "prompt": "\n".join(lines) if lines else title,
-        "segment_count": len(segments),
-    }

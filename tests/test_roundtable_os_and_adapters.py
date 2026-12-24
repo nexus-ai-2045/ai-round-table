@@ -7,7 +7,6 @@ import pytest
 from roundtable.mcp_bridge import (
     NexusMemoryGraphBridge,
     SqlewSyncBridge,
-    draft_topic_from_kanary_json,
 )
 from roundtable.roundtable_os import (
     adopt_spec,
@@ -141,7 +140,7 @@ def test_roundtable_os_full_lifecycle_and_stale_detection(tmp_path: Path) -> Non
     assert summary["stale_results_count"] == 1
 
 
-def test_mcp_bridges_fail_open_and_kanary_draft() -> None:
+def test_mcp_bridges_fail_open() -> None:
     nmg = NexusMemoryGraphBridge(endpoint=None)
     lookup = nmg.search_knowledge("Outbox pattern")
     assert lookup.status == "unavailable"
@@ -150,10 +149,3 @@ def test_mcp_bridges_fail_open_and_kanary_draft() -> None:
     sqlew = SqlewSyncBridge(endpoint=None)
     sync = sqlew.sync_decision({"id": "adopt-1", "spec_version": "v1"})
     assert sync["sqlew_sync_status"] == "pending"
-
-    draft = draft_topic_from_kanary_json({
-        "metadata": {"id": "rec-1", "title": "Roundtable 音声メモ"},
-        "transcript": {"segments": [{"track": "mic", "text": "左半分ワイドにしたい"}]},
-    })
-    assert draft["source"] == "kanary-voice"
-    assert "左半分ワイドにしたい" in draft["prompt"]
