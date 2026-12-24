@@ -1,12 +1,14 @@
 """Roundtable Deck (Swift GUI) 向けの常駐ローカル HTTP ブリッジ。
 
 標準ライブラリのみで 127.0.0.1 に待受けし、毎回の CLI 起動オーバーヘッドを
-なくして 1〜5ms で議事録 SSOT の投影とディスパッチ受付を返す。
+なくして 1〜5ms で議事録 SSOT の投影・neku_mode ディスパッチ・人間裁定・
+学習カード棚・隔離 worktree 受渡し・残量/アダプタ観測を提供する。
 """
 from __future__ import annotations
 
 import argparse
 import json
+import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -14,8 +16,16 @@ from typing import Any
 
 from .atomicio import atomic_write
 from .filelock import FileLock
-from .neku_mode import build_role_packets
+from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
+from .neku_mode import build_role_packets, check_ael_spec
 from .read_model import export_topic
+from .roundtable_os import (
+    adopt_spec,
+    prepare_worktree_handoff,
+    record_learning,
+    summarize_topic_os_state,
+)
+from .seat_adapters import AdapterRegistry
 
 _PROVIDER_LABELS = {
     "antigravity": ("Antigravity", "司令塔・統合"),
@@ -39,8 +49,13 @@ def _map_state(raw_state: str) -> str:
     return "idle"
 
 
-def build_deck_state(root: Path, active_slug: str | None = None) -> dict[str, Any]:
+def build_deck_state(
+    root: Path,
+    active_slug: str | None = None,
+    registry: AdapterRegistry | None = None,
+) -> dict[str, Any]:
     """外部 Git ROOT の minutes/ を走査して Swift DeckState 互換の辞書を返す。"""
+    reg = registry or AdapterRegistry()
     minutes_root = root / "minutes"
     sessions: list[dict[str, Any]] = []
 
@@ -51,6 +66,7 @@ def build_deck_state(root: Path, active_slug: str | None = None) -> dict[str, An
             if exported.get("status") != "available":
                 continue
 
+            os_summary = summarize_topic_os_state(root, slug)
             threads: list[dict[str, Any]] = []
             inv_by_participant: dict[str, list[dict[str, Any]]] = {}
             for inv in exported.get("invocations", []):
@@ -80,10 +96,13 @@ def build_deck_state(root: Path, active_slug: str | None = None) -> dict[str, An
 
             has_unknown = any(t["status"] == "waitingHuman" for t in threads)
             running_count = sum(1 for t in threads if t["status"] == "running")
+            stale_count = os_summary["stale_results_count"]
+            spec_tag = f" ({os_summary['latest_spec_version']})" if os_summary["latest_spec_version"] else ""
             phase_label = (
-                "判断ゲート待ち" if has_unknown
-                else f"{running_count}席 稼働中" if running_count > 0
-                else "合議待機中"
+                f"版ズレ検知 {stale_count}件" if stale_count > 0
+                else "判断ゲート待ち" if has_unknown
+                else f"{running_count}席 稼働中{spec_tag}" if running_count > 0
+                else f"合議待機中{spec_tag}"
             )
             gate_reason = (
                 "送達不明または確認待ちの席があります。内容を確認してから次へ進んでください。"
@@ -106,27 +125,30 @@ def build_deck_state(root: Path, active_slug: str | None = None) -> dict[str, An
         if active_slug and any(s["slug"] == active_slug for s in sessions)
         else (sessions[0]["id"] if sessions else "")
     )
-
-    usages = [
-        {"id": "u-agy", "provider": "antigravity", "usedPercent": 5, "remainingLabel": "計測待機", "resetAtLabel": "--"},
-        {"id": "u-claude", "provider": "claude", "usedPercent": 0, "remainingLabel": "計測待機", "resetAtLabel": "--"},
-        {"id": "u-codex", "provider": "codex", "usedPercent": 0, "remainingLabel": "計測待機", "resetAtLabel": "--"},
-    ]
+    ael_info = check_ael_spec(root)
+    ael_label = f"AEL: {ael_info['status']}"
 
     return {
         "selectedProviderFilter": None,
         "selectedRepoFilter": "すべてのリポジトリ",
         "activeSessionId": chosen_id,
         "sessions": sessions,
-        "usages": usages,
+        "usages": reg.list_usage(),
         "usageExpanded": False,
         "bridgeConnected": True,
         "magnetStatusText": "右スナップ待機中",
+        "aelStatusLabel": ael_label,
     }
 
 
-def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]:
-    """左パネルからの1セッション入力を安全にトピック配下へ記録する。"""
+def enqueue_deck_dispatch(
+    root: Path,
+    payload: dict[str, Any],
+    *,
+    registry: AdapterRegistry | None = None,
+    nmg_bridge: NexusMemoryGraphBridge | None = None,
+) -> dict[str, Any]:
+    """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録する。"""
     slug = str(payload.get("topicSlug") or "").strip()
     prompt = str(payload.get("prompt") or "").strip()
     mode = str(payload.get("mode") or "設計").strip()
@@ -138,10 +160,9 @@ def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]
     if not isinstance(providers, list) or not providers:
         return {"ok": False, "message": "送信先プロバイダが未指定です"}
 
-    queue_dir = root / "minutes" / slug / "scratch"
-    queue_dir.mkdir(parents=True, exist_ok=True)
-    queue_path = queue_dir / "deck_dispatch_queue.json"
-    lock_path = queue_dir / ".deck_dispatch.lock"
+    reg = registry or AdapterRegistry()
+    nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
+    knowledge = nmg.search_knowledge(prompt[:200])
 
     plan = build_role_packets(
         topic_slug=slug,
@@ -150,6 +171,32 @@ def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]
         providers=[str(p) for p in providers],
         repos=[root.name],
     )
+
+    receipts: list[dict[str, Any]] = []
+    for pkt in plan["packets"]:
+        inv_id = f"deck-{uuid.uuid4().hex[:8]}"
+        rec = reg.dispatch_with_safe_fallback(
+            provider=pkt["provider"],
+            invocation_id=inv_id,
+            topic_slug=slug,
+            instruction=pkt["instruction"],
+            dry_run=True,
+        )
+        receipts.append({
+            "invocation_id": rec.invocation_id,
+            "provider": rec.provider,
+            "transport": rec.transport,
+            "tier": rec.tier,
+            "status": rec.status,
+            "detail": rec.detail,
+            "fallback_from": rec.fallback_from,
+        })
+
+    queue_dir = root / "minutes" / slug / "scratch"
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    queue_path = queue_dir / "deck_dispatch_queue.json"
+    lock_path = queue_dir / ".deck_dispatch.lock"
+
     entry = {
         "queued_at": datetime.now(timezone.utc).isoformat(),
         "topic_slug": slug,
@@ -157,9 +204,12 @@ def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]
         "pstack_flow": plan["pstack_flow"],
         "require_decision_gate": plan["require_decision_gate"],
         "require_ael_check": plan["require_ael_check"],
+        "external_knowledge_status": knowledge.status,
+        "external_refs": knowledge.hits,
         "prompt": prompt,
         "providers": [str(p) for p in providers],
         "role_packets": plan["packets"],
+        "receipts": receipts,
         "status": "queued",
     }
 
@@ -175,10 +225,24 @@ def enqueue_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]
         existing.append(entry)
         atomic_write(queue_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
 
-    return {"ok": True, "message": f"{len(providers)}席向けの依頼をキューへ記録しました"}
+    return {
+        "ok": True,
+        "message": f"{len(providers)}席向けの依頼をキューへ記録しました",
+        "receipts": receipts,
+    }
 
 
-def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
+def make_handler(
+    root: Path,
+    *,
+    registry: AdapterRegistry | None = None,
+    nmg_bridge: NexusMemoryGraphBridge | None = None,
+    sqlew_bridge: SqlewSyncBridge | None = None,
+) -> type[BaseHTTPRequestHandler]:
+    reg = registry or AdapterRegistry()
+    nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
+    sqlew = sqlew_bridge or SqlewSyncBridge(endpoint=None)
+
     class DeckBridgeHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
             raw = json.dumps(body, ensure_ascii=False).encode("utf-8")
@@ -188,6 +252,21 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
             self.end_headers()
             self.wfile.write(raw)
 
+        def _read_json_body(self) -> dict[str, Any] | None:
+            length = int(self.headers.get("Content-Length") or "0")
+            if length <= 0 or length > 256 * 1024:
+                self._send_json(400, {"ok": False, "message": "invalid payload size"})
+                return None
+            try:
+                parsed = json.loads(self.rfile.read(length).decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                self._send_json(400, {"ok": False, "message": "invalid json"})
+                return None
+            if not isinstance(parsed, dict):
+                self._send_json(400, {"ok": False, "message": "json object required"})
+                return None
+            return parsed
+
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             return
 
@@ -196,25 +275,84 @@ def make_handler(root: Path) -> type[BaseHTTPRequestHandler]:
                 self._send_json(200, {"ok": True, "root": str(root)})
                 return
             if self.path.startswith("/api/state"):
-                self._send_json(200, build_deck_state(root))
+                self._send_json(200, build_deck_state(root, registry=reg))
+                return
+            if self.path == "/api/adapters":
+                self._send_json(200, {"ok": True, "adapters": reg.list_health()})
+                return
+            if self.path == "/api/usage":
+                self._send_json(200, {"ok": True, "usages": reg.list_usage()})
                 return
             self._send_json(404, {"ok": False, "message": "not found"})
 
         def do_POST(self) -> None:
-            if self.path != "/api/dispatch":
-                self._send_json(404, {"ok": False, "message": "not found"})
+            payload = self._read_json_body()
+            if payload is None:
                 return
-            length = int(self.headers.get("Content-Length") or "0")
-            if length <= 0 or length > 256 * 1024:
-                self._send_json(400, {"ok": False, "message": "invalid payload size"})
+
+            if self.path == "/api/dispatch":
+                result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
+                self._send_json(200 if result["ok"] else 400, result)
                 return
-            try:
-                payload = json.loads(self.rfile.read(length).decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                self._send_json(400, {"ok": False, "message": "invalid json"})
+
+            if self.path == "/api/adopt":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    record = adopt_spec(
+                        root,
+                        slug,
+                        text=str(payload.get("text") or ""),
+                        reason=str(payload.get("reason") or ""),
+                        response_ids=payload.get("responseIds") or [],
+                        rejected_alternatives=payload.get("rejectedAlternatives") or [],
+                        constraints=payload.get("constraints") or [],
+                    )
+                    sync_res = sqlew.sync_decision(record)
+                    ael_res = check_ael_spec(root)
+                    self._send_json(200, {
+                        "ok": True,
+                        "decision": record,
+                        "sqlew": sync_res,
+                        "ael": ael_res,
+                    })
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
                 return
-            result = enqueue_deck_dispatch(root, payload if isinstance(payload, dict) else {})
-            self._send_json(200 if result["ok"] else 400, result)
+
+            if self.path == "/api/learn":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    rec = record_learning(
+                        root,
+                        slug,
+                        card_id=str(payload.get("cardId") or ""),
+                        title=str(payload.get("title") or ""),
+                        status=str(payload.get("status") or ""),
+                        memo=str(payload.get("memo") or ""),
+                    )
+                    self._send_json(200, {"ok": True, "learning": rec})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            if self.path == "/api/handoff-impl":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    rec = prepare_worktree_handoff(
+                        root,
+                        slug,
+                        target_repo=str(payload.get("targetRepo") or root.name),
+                        worktree_branch=str(payload.get("worktreeBranch") or f"feat/{slug}"),
+                        provider=str(payload.get("provider") or "codex"),
+                        allowed_scope=str(payload.get("allowedScope") or "**"),
+                        acceptance_criteria=payload.get("acceptanceCriteria") or [],
+                    )
+                    self._send_json(200, {"ok": True, "handoff": rec})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            self._send_json(404, {"ok": False, "message": "not found"})
 
     return DeckBridgeHandler
 

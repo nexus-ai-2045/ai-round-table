@@ -84,6 +84,11 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             sem.signal()
             return
         }
+        guard let adapters = await client.fetchAdapters(), adapters.ok, !adapters.adapters.isEmpty else {
+            fputs("BRIDGE_E2E_FAIL: could not fetch adapters from \(bridgeURL)\n", stderr)
+            sem.signal()
+            return
+        }
         let slug = initial.sessions[0].slug
         let res = await client.dispatch(
             BridgeDispatchPayload(
@@ -98,7 +103,43 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             sem.signal()
             return
         }
-        print("BRIDGE_E2E_PASSED: fetched slug=\(slug) seats=\(initial.sessions[0].threads.count) dispatch=\(res.message)")
+        let adoptOK = await client.postSimple(
+            path: "api/adopt",
+            payload: BridgeAdoptPayload(
+                topicSlug: slug,
+                text: "左50%ワイド＋右折り紙タブ＋AEL検証ゲート",
+                reason: "1セッション合議と並列実装を両立するため",
+                rejectedAlternatives: ["1アプリ埋め込み"],
+                constraints: ["delivery-unknown時の自動再送禁止"]
+            )
+        )
+        let learnOK = await client.postSimple(
+            path: "api/learn",
+            payload: BridgeLearnPayload(
+                topicSlug: slug,
+                cardId: "lc-e2e-1",
+                title: "Outbox パターン",
+                status: "understood",
+                memo: "E2E自動確認"
+            )
+        )
+        let handoffOK = await client.postSimple(
+            path: "api/handoff-impl",
+            payload: BridgeHandoffPayload(
+                topicSlug: slug,
+                targetRepo: "ai-round-table",
+                worktreeBranch: "feat/e2e-worktree",
+                provider: "codex",
+                allowedScope: "roundtable/**",
+                acceptanceCriteria: ["pytest green", "ael check"]
+            )
+        )
+        guard adoptOK && learnOK && handoffOK else {
+            fputs("BRIDGE_E2E_FAIL: adopt=\(adoptOK) learn=\(learnOK) handoff=\(handoffOK)\n", stderr)
+            sem.signal()
+            return
+        }
+        print("BRIDGE_E2E_PASSED: slug=\(slug) adapters=\(adapters.adapters.count) dispatch/adopt/learn/handoff=ALL_OK")
         box.code = 0
         sem.signal()
     }

@@ -48,16 +48,29 @@ swift build
 .build/debug/RoundtableDeck --self-test
 .build/debug/RoundtableDeck --bridge-e2e --bridge "http://127.0.0.1:${PORT}"
 
-# 4. SSOT 側へ neku_mode 役割パケット付きで永続化されたことを検証
-python3 - "$TMP_ROOT/minutes/e2e-topic/scratch/deck_dispatch_queue.json" <<'PY'
-import json, sys
-data = json.loads(open(sys.argv[1], encoding="utf-8").read())
-assert len(data) == 1, f"expected 1 queued item, got {len(data)}"
-item = data[0]
+# 4. SSOT 側へ neku_mode 役割パケット・Spec v1・learning_notes・handoff が永続化されたことを検証
+python3 - "$TMP_ROOT/minutes/e2e-topic" <<'PY'
+import json, pathlib, sys
+tdir = pathlib.Path(sys.argv[1])
+queue = json.loads((tdir / "scratch" / "deck_dispatch_queue.json").read_text(encoding="utf-8"))
+assert len(queue) == 1
+item = queue[0]
 assert item["topic_slug"] == "e2e-topic"
 assert item["require_ael_check"] is True
 assert len(item["role_packets"]) == 3
-print("E2E_SSOT_VERIFIED:", item["topic_slug"], "packets=", len(item["role_packets"]), "flow=", item["pstack_flow"])
+assert len(item["receipts"]) == 3
+
+spec_v1 = tdir / "specs" / "spec_v1.md"
+assert spec_v1.exists(), "spec_v1.md not created"
+learning = tdir / "learning_notes.md"
+assert learning.exists(), "learning_notes.md not created"
+
+journal = json.loads((tdir / "journal.json").read_text(encoding="utf-8"))
+actions = [a["action"] for a in journal.get("human_actions", [])]
+assert "workspace.adopt" in actions
+assert "workspace.learn" in actions
+assert "workspace.handoff_impl" in actions
+print("E2E_SSOT_VERIFIED:", item["topic_slug"], "actions=", actions, "receipts=", len(item["receipts"]))
 PY
 
 echo "HEADLESS_E2E_ALL_PASSED"
