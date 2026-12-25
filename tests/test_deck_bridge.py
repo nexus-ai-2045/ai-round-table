@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -76,6 +77,33 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
         queued = json.loads(queue_file.read_text(encoding="utf-8"))
         assert len(queued) == 1
         assert queued[0]["providers"] == ["antigravity", "claude", "codex"]
+
+        # トピック配下にロックファイルを残さず <root>/.locks/<slug>/ へ分離する契約 (解放時にファイル自体は unlink)
+        assert not (tmp_path / "minutes" / "deck-http" / "scratch" / ".deck_dispatch.lock").exists()
+        assert (tmp_path / ".locks" / "deck-http").is_dir()
+
+        # /api/health はローカル絶対パスを返さない
+        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as resp:
+            health = json.loads(resp.read().decode("utf-8"))
+            assert health["ok"] is True
+            assert "root" not in health
+
+        # 不正 slug (大文字 / アンダースコア) は 400 で拒否
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/dispatch",
+            data=json.dumps({
+                "topicSlug": "Bad_Slug",
+                "prompt": "test",
+                "providers": ["codex"],
+            }).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_req, timeout=2)
+            assert False, "expected HTTPError 400 for invalid slug"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
     finally:
         server.shutdown()
         server.server_close()

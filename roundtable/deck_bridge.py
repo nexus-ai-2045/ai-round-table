@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import argparse
 import json
+import threading
+import time
 import uuid
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 from .atomicio import atomic_write
 from .filelock import FileLock
 from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
 from .neku_mode import build_role_packets, check_ael_spec
+from .paths import topic_dir, validate_slug
 from .read_model import export_topic
 from .roundtable_os import (
     adopt_spec,
@@ -37,6 +41,32 @@ _PROVIDER_LABELS = {
     "grok": ("Grok", "逆張りレビュー"),
     "chatgpt": ("ChatGPT", "UX・別案"),
 }
+
+
+_AEL_CACHE_LOCK = threading.Lock()
+_AEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_AEL_CACHE_TTL_S = 60.0
+
+
+def _get_cached_ael_status(root: Path) -> dict[str, Any]:
+    """/api/state をブロックしないよう .ael/ 未構成は即返却し、存在時は TTL キャッシュする。"""
+    if not (root / ".ael").exists():
+        return {"status": "not_configured", "detail": ".ael/ 未構成"}
+    key = str(root.resolve())
+    now = time.monotonic()
+    with _AEL_CACHE_LOCK:
+        cached = _AEL_CACHE.get(key)
+        if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
+            return cached[1]
+        _AEL_CACHE[key] = (now, {"status": "checking", "detail": "非同期検査中"})
+
+    def _runner() -> None:
+        res = check_ael_spec(root)
+        with _AEL_CACHE_LOCK:
+            _AEL_CACHE[key] = (time.monotonic(), res)
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return cached[1] if cached else {"status": "checking", "detail": "非同期検査中"}
 
 
 def _map_state(raw_state: str) -> str:
@@ -134,7 +164,7 @@ def build_deck_state(
         if active_slug and any(s["slug"] == active_slug for s in sessions)
         else (sessions[0]["id"] if sessions else "")
     )
-    ael_info = check_ael_spec(root)
+    ael_info = _get_cached_ael_status(root)
     ael_label = f"AEL: {ael_info['status']}"
 
     return {
@@ -158,11 +188,13 @@ def enqueue_deck_dispatch(
     nmg_bridge: NexusMemoryGraphBridge | None = None,
 ) -> dict[str, Any]:
     """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録する。"""
-    slug = str(payload.get("topicSlug") or "").strip()
+    raw_slug = str(payload.get("topicSlug") or "").strip()
     prompt = str(payload.get("prompt") or "").strip()
     mode = str(payload.get("mode") or "設計").strip()
     providers = payload.get("providers") or []
-    if not slug or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in slug):
+    try:
+        slug = validate_slug(raw_slug)
+    except ValueError:
         return {"ok": False, "message": "不正な topicSlug です"}
     if not prompt:
         return {"ok": False, "message": "prompt が空です"}
@@ -201,10 +233,11 @@ def enqueue_deck_dispatch(
             "fallback_from": rec.fallback_from,
         })
 
-    queue_dir = root / "minutes" / slug / "scratch"
+    tdir = topic_dir(root, slug)
+    queue_dir = tdir / "scratch"
     queue_dir.mkdir(parents=True, exist_ok=True)
     queue_path = queue_dir / "deck_dispatch_queue.json"
-    lock_path = queue_dir / ".deck_dispatch.lock"
+    lock_path = root / ".locks" / slug / "deck_dispatch.lock"
 
     entry = {
         "queued_at": datetime.now(timezone.utc).isoformat(),
@@ -262,7 +295,11 @@ def make_handler(
             self.wfile.write(raw)
 
         def _read_json_body(self) -> dict[str, Any] | None:
-            length = int(self.headers.get("Content-Length") or "0")
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                self._send_json(400, {"ok": False, "message": "invalid content-length"})
+                return None
             if length <= 0 or length > 256 * 1024:
                 self._send_json(400, {"ok": False, "message": "invalid payload size"})
                 return None
@@ -280,16 +317,19 @@ def make_handler(
             return
 
         def do_GET(self) -> None:
-            if self.path == "/api/health":
-                self._send_json(200, {"ok": True, "root": str(root)})
+            parsed = urlsplit(self.path)
+            if parsed.path == "/api/health":
+                self._send_json(200, {"ok": True, "rootName": root.name})
                 return
-            if self.path.startswith("/api/state"):
-                self._send_json(200, build_deck_state(root, registry=reg))
+            if parsed.path == "/api/state":
+                qs = parse_qs(parsed.query)
+                active_slug = (qs.get("active_slug") or [None])[0]
+                self._send_json(200, build_deck_state(root, active_slug=active_slug, registry=reg))
                 return
-            if self.path == "/api/adapters":
+            if parsed.path == "/api/adapters":
                 self._send_json(200, {"ok": True, "adapters": reg.list_health()})
                 return
-            if self.path == "/api/usage":
+            if parsed.path == "/api/usage":
                 self._send_json(200, {"ok": True, "usages": reg.list_usage()})
                 return
             self._send_json(404, {"ok": False, "message": "not found"})
@@ -301,12 +341,18 @@ def make_handler(
 
             if self.path == "/api/topics":
                 try:
+                    raw_repos = payload.get("repos")
+                    raw_providers = payload.get("providers")
+                    if raw_repos is not None and not isinstance(raw_repos, list):
+                        raise ValueError("repos must be a list")
+                    if raw_providers is not None and not isinstance(raw_providers, list):
+                        raise ValueError("providers must be a list")
                     created = create_topic_workspace(
                         root,
                         slug=str(payload.get("slug") or ""),
                         title=str(payload.get("title") or ""),
-                        repos=payload.get("repos") or [root.name],
-                        providers=payload.get("providers") or ["antigravity", "claude", "codex", "grok"],
+                        repos=[str(r) for r in raw_repos] if raw_repos is not None else [root.name],
+                        providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
                     )
                     self._send_json(200, {"ok": True, "topic": created})
                 except ValueError as exc:
@@ -316,12 +362,18 @@ def make_handler(
             if self.path == "/api/relay-round":
                 try:
                     slug = str(payload.get("topicSlug") or "").strip()
+                    raw_providers = payload.get("providers")
+                    raw_quotes = payload.get("quotedOpinions")
+                    if raw_providers is not None and not isinstance(raw_providers, list):
+                        raise ValueError("providers must be a list")
+                    if raw_quotes is not None and not isinstance(raw_quotes, list):
+                        raise ValueError("quotedOpinions must be a list")
                     relayed = build_relay_packets(
                         root,
                         slug,
                         focus_prompt=str(payload.get("focusPrompt") or ""),
-                        target_providers=[str(p) for p in (payload.get("providers") or [])],
-                        quoted_opinions=payload.get("quotedOpinions") or [],
+                        target_providers=[str(p) for p in (raw_providers or [])],
+                        quoted_opinions=raw_quotes or [],
                     )
                     self._send_json(200, {"ok": True, "relay": relayed})
                 except ValueError as exc:

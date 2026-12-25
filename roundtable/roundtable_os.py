@@ -13,7 +13,7 @@ from typing import Any
 
 from .atomicio import atomic_write
 from .filelock import FileLock
-from .paths import topic_dir
+from .paths import topic_dir, validate_slug
 
 
 def _now_iso() -> str:
@@ -69,11 +69,18 @@ def validate_opinion_v2(payload: dict[str, Any]) -> list[str]:
     return errors
 
 
+def _topic_lock_path(root: Path, slug: str, name: str) -> Path:
+    """既存 TopicPaths.lock と同一の <root>/.locks/<slug>/<name>.lock を返す。"""
+    clean = validate_slug(slug)
+    return root / ".locks" / clean / f"{name}.lock"
+
+
 def _update_journal(root: Path, slug: str, mutator) -> dict[str, Any]:
-    tdir = topic_dir(root, slug)
+    clean = validate_slug(slug)
+    tdir = topic_dir(root, clean)
     tdir.mkdir(parents=True, exist_ok=True)
     journal_path = tdir / "journal.json"
-    lock_path = tdir / ".journal.lock"
+    lock_path = _topic_lock_path(root, clean, "journal.json")
 
     with FileLock(lock_path):
         if journal_path.exists():
@@ -103,8 +110,13 @@ def adopt_spec(
         raise ValueError("text and reason are required for human adoption")
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
-        prior_adopts = [a for a in journal["human_actions"] if a.get("action") == "workspace.adopt"]
-        version_num = len(prior_adopts) + 1
+        prior_nums: list[int] = []
+        for a in journal["human_actions"]:
+            if a.get("action") == "workspace.adopt":
+                ver = str(a.get("spec_version") or "")
+                if ver.startswith("v") and ver[1:].isdigit():
+                    prior_nums.append(int(ver[1:]))
+        version_num = (max(prior_nums) + 1) if prior_nums else 1
         spec_version = f"v{version_num}"
         action_id = _new_action_id("adopt")
         at = _now_iso()
@@ -112,6 +124,8 @@ def adopt_spec(
         specs_dir = tdir / "specs"
         specs_dir.mkdir(parents=True, exist_ok=True)
         spec_path = specs_dir / f"spec_{spec_version}.md"
+        if spec_path.exists():
+            raise ValueError(f"spec file already exists: {spec_path.name}")
         rejected = rejected_alternatives or []
         cons = constraints or []
         spec_md = (
@@ -187,6 +201,9 @@ def record_learning(
     memo: str = "",
     source_invocation_id: str = "",
 ) -> dict[str, Any]:
+    clean_card_id = card_id.strip()
+    if not clean_card_id:
+        raise ValueError("card_id is required")
     if status not in ("understood", "queued_for_later", "deep_dive_requested"):
         raise ValueError(f"invalid learning status: {status}")
 
@@ -195,7 +212,7 @@ def record_learning(
         record = {
             "id": _new_action_id("learn"),
             "action": "workspace.learn",
-            "card_id": card_id,
+            "card_id": clean_card_id,
             "title": title.strip(),
             "source_invocation_id": source_invocation_id,
             "status": status,
@@ -207,8 +224,10 @@ def record_learning(
         if status == "understood":
             notes_path = tdir / "learning_notes.md"
             existing = notes_path.read_text(encoding="utf-8") if notes_path.exists() else f"# Learning Notes ({slug})\n\n"
-            addition = f"## {title.strip()} (`{card_id}`)\n- 記録日時: {at}\n- メモ: {memo.strip() or '(なし)'}\n\n"
-            atomic_write(notes_path, existing + addition)
+            marker = f"(`{clean_card_id}`)"
+            if marker not in existing:
+                addition = f"## {title.strip()} {marker}\n- 記録日時: {at}\n- メモ: {memo.strip() or '(なし)'}\n\n"
+                atomic_write(notes_path, existing + addition)
 
         return record
 
@@ -328,15 +347,14 @@ def create_topic_workspace(
     providers: list[str] | None = None,
 ) -> dict[str, Any]:
     """外部 Git ROOT に新規議題ディレクトリと初期 SSOT ファイルを原子的作成する。"""
-    clean_slug = slug.strip()
-    if not clean_slug or any(ch not in "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_" for ch in clean_slug):
-        raise ValueError("invalid slug")
+    clean_slug = validate_slug(slug.strip())
     clean_title = title.strip() or clean_slug
     tdir = topic_dir(root, clean_slug)
     if (tdir / "journal.json").exists():
         raise ValueError(f"topic already exists: {clean_slug}")
 
-    tdir.mkdir(parents=True, exist_ok=True)
+    (tdir / "scratch").mkdir(parents=True, exist_ok=True)
+    (tdir / "snapshot").mkdir(parents=True, exist_ok=True)
     seat_providers = providers or ["antigravity", "claude", "codex", "grok"]
     repo_list = [r.strip() for r in (repos or [root.name]) if r.strip()]
 

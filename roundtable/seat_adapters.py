@@ -212,13 +212,22 @@ class AntigravitySeatAdapter(_BaseLocalAdapter):
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
+        if not dry_run:
+            return DispatchReceipt(
+                invocation_id=invocation_id,
+                provider=self.provider,
+                transport=h.transport,
+                tier=self.tier,
+                status="queued_manual",
+                detail="Antigravity 実送信ワーカー未接続のためキュー待機",
+            )
         return DispatchReceipt(
             invocation_id=invocation_id,
             provider=self.provider,
             transport=h.transport,
             tier=self.tier,
-            status="delivered" if not dry_run else "queued_manual",
-            detail="Antigravity 席へ準備済み" if dry_run else "Antigravity 席へ配送済み",
+            status="queued_manual",
+            detail="Antigravity 席へ準備済み",
         )
 
 
@@ -244,8 +253,8 @@ class ClaudeSeatAdapter(_BaseLocalAdapter):
             provider=self.provider,
             transport="claude-socket",
             tier=self.tier,
-            status="delivered" if not dry_run else "queued_manual",
-            detail="Claude 席へ準備済み" if dry_run else "claude-socket へ配送済み",
+            status="queued_manual",
+            detail="Claude 席へ準備済み" if dry_run else "claude-socket 実送信ワーカー未接続のためキュー待機",
         )
 
 
@@ -319,8 +328,8 @@ class CodexSeatAdapter(_BaseLocalAdapter):
             provider=self.provider,
             transport="codex-queue",
             tier=self.tier,
-            status="delivered" if not dry_run else "queued_manual",
-            detail="codex-queue へ準備済み" if dry_run else "codex-queue へ配送済み",
+            status="queued_manual",
+            detail="codex-queue へ準備済み" if dry_run else "codex-queue 実送信ワーカー未接続のためキュー待機",
         )
 
 
@@ -347,8 +356,8 @@ class AcpSeatAdapter(_BaseLocalAdapter):
             provider=self.provider,
             transport=h.transport,
             tier=self.tier,
-            status="delivered" if not dry_run else "queued_manual",
-            detail=f"{self.provider} ACP へ準備済み" if dry_run else f"{self.provider} ACP へ配送済み",
+            status="queued_manual",
+            detail=f"{self.provider} ACP へ準備済み" if dry_run else f"{self.provider} ACP 実送信ワーカー未接続のためキュー待機",
         )
 
 

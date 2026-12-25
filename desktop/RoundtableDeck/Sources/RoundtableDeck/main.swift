@@ -41,6 +41,13 @@ struct CLIConfig {
     }
 }
 
+func normalizeTopicSlug(_ title: String) -> String {
+    let raw = title.lowercased().map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? String($0) : "-" }.joined()
+    let collapsed = raw.replacingOccurrences(of: "-+", with: "-", options: .regularExpression)
+        .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
+    return collapsed.isEmpty ? "topic-\(Int(Date().timeIntervalSince1970))" : collapsed
+}
+
 func executeSelfTests() -> Int32 {
     let screen = CGRect(x: 0, y: 0, width: 1728, height: 1117)
     let visible = CGRect(x: 0, y: 70, width: 1728, height: 1012)
@@ -68,7 +75,12 @@ func executeSelfTests() -> Int32 {
         return 1
     }
 
-    print("SELF_TEST_PASSED: 3/3 checks ok (wide=\(Int(leftWide.width))px, rightX=\(Int(right.origin.x))px)")
+    guard normalizeTopicSlug("A & B__Test!") == "a-b-test" else {
+        fputs("SELF_TEST_FAIL: slug normalization mismatch\n", stderr)
+        return 1
+    }
+
+    print("SELF_TEST_PASSED: 4/4 checks ok (wide=\(Int(leftWide.width))px, rightX=\(Int(right.origin.x))px)")
     return 0
 }
 
@@ -216,13 +228,15 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onDispatchPrompt: { [weak self] prompt, mode in
                 guard let self else { return }
+                let seatProviders = Array(Set((viewModel.state.activeSession?.threads ?? []).map { $0.provider.rawValue })).sorted()
+                let targets = seatProviders.isEmpty ? ["antigravity", "claude", "codex", "grok"] : seatProviders
                 Task { @MainActor in
                     let res = await self.bridge.dispatch(
                         BridgeDispatchPayload(
                             topicSlug: viewModel.state.activeSession?.slug ?? "default",
                             mode: mode.rawValue,
                             prompt: prompt,
-                            providers: ["antigravity", "claude", "codex", "grok"]
+                            providers: targets
                         )
                     )
                     viewModel.state.magnetStatusText = res.message
@@ -235,10 +249,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onCreateTopic: { [weak self] title, repos in
                 guard let self else { return }
-                let slug = title.lowercased().map { ($0.isASCII && ($0.isLetter || $0.isNumber)) ? $0 : "-" }
-                    .reduce(into: "") { $0.append($1) }
-                    .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
-                let safeSlug = slug.isEmpty ? "topic-\(Int(Date().timeIntervalSince1970))" : slug
+                let safeSlug = normalizeTopicSlug(title)
                 Task { @MainActor in
                     let ok = await self.bridge.postSimple(
                         path: "api/topics",
@@ -265,6 +276,8 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             },
             onRelayRound: { [weak self] focusPrompt in
                 guard let self else { return }
+                let seatProviders = Array(Set((viewModel.state.activeSession?.threads ?? []).map { $0.provider.rawValue })).sorted()
+                let targets = seatProviders.isEmpty ? ["claude", "codex", "grok"] : seatProviders
                 Task { @MainActor in
                     let slug = viewModel.state.activeSession?.slug ?? "default"
                     let quotes = (viewModel.state.activeSession?.threads ?? []).prefix(3).map {
@@ -272,7 +285,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     let ok = await self.bridge.postSimple(
                         path: "api/relay-round",
-                        payload: BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: ["claude", "codex", "grok"], quotedOpinions: quotes)
+                        payload: BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: targets, quotedOpinions: quotes)
                     )
                     viewModel.state.magnetStatusText = ok ? "次ラウンド引用リレーを準備しました" : "引用リレー失敗（ブリッジ未接続）"
                 }
@@ -320,7 +333,11 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             Task { @MainActor [weak self] in
                 guard let self, let vm = self.activeViewModel else { return }
                 let prov = vm.state.activeRightProvider
-                let outcome = self.magnet.snapToRight(appName: prov.macAppName, panelWindow: self.window)
+                let outcome = self.magnet.snapToRight(
+                    appName: prov.macAppName,
+                    panelWindow: self.window,
+                    activateTarget: false
+                )
                 vm.state.magnetStatusText = outcome.statusMessage
             }
         }

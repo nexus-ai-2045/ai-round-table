@@ -93,6 +93,10 @@ final class WindowMagnetController {
     }
 
     func snapChromeProfileToRight(profileDirectory: String, panelWindow: NSWindow?) -> MagnetOutcome {
+        let validProfile = profileDirectory.range(of: "^(Default|Profile [0-9]+|Guest Profile)$", options: .regularExpression) != nil
+        guard validProfile else {
+            return .activatedOnly(appName: "Google Chrome", reason: "不正なプロファイル名")
+        }
         let chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if FileManager.default.isExecutableFile(atPath: chromePath) {
             let proc = Process()
@@ -106,7 +110,8 @@ final class WindowMagnetController {
     func snapToRight(
         appName: String,
         panelWindow: NSWindow?,
-        preferredTitleHints: [String] = []
+        preferredTitleHints: [String] = [],
+        activateTarget: Bool = true
     ) -> MagnetOutcome {
         let running = NSWorkspace.shared.runningApplications.first { app in
             (app.localizedName?.caseInsensitiveCompare(appName) == .orderedSame) ||
@@ -117,7 +122,9 @@ final class WindowMagnetController {
             return .appNotRunning(appName: appName)
         }
 
-        targetApp.activate(options: [.activateAllWindows])
+        if activateTarget {
+            targetApp.activate(options: [.activateAllWindows])
+        }
 
         guard AXIsProcessTrusted() else {
             return .activatedOnly(appName: appName, reason: "アクセシビリティ権限未許可")

@@ -11,6 +11,9 @@ cleanup() {
   if [[ -n "$BRIDGE_PID" ]] && kill -0 "$BRIDGE_PID" 2>/dev/null; then
     kill "$BRIDGE_PID" 2>/dev/null || true
   fi
+  if [[ -d "$TMP_ROOT" ]]; then
+    python3 -c 'import shutil, sys; shutil.rmtree(sys.argv[1], ignore_errors=True)' "$TMP_ROOT" || true
+  fi
 }
 trap cleanup EXIT INT TERM
 

@@ -200,6 +200,17 @@ def test_create_topic_workspace_and_relay_round(tmp_path: Path) -> None:
     assert relayed["round"] == 2
     assert len(relayed["packets"]) == 2
     assert "外部Git正本を維持" in relayed["packets"][0]["instruction"]
+    # ロックは <root>/.locks/<slug>/ 側に置かれ、トピック配下を汚さない (解放時にファイル自体は unlink)
+    assert not (tmp_path / "minutes" / "multi-repo-topic" / ".journal.lock").exists()
+    assert (tmp_path / ".locks" / "multi-repo-topic").is_dir()
+
+    # 空 card_id は拒否、同一 card_id の understood 再記録は重複追記しない
+    with pytest.raises(ValueError):
+        record_learning(tmp_path, "multi-repo-topic", card_id="  ", title="空", status="understood")
+    record_learning(tmp_path, "multi-repo-topic", card_id="lc-dup", title="重複防止", status="understood")
+    record_learning(tmp_path, "multi-repo-topic", card_id="lc-dup", title="重複防止", status="understood")
+    notes = (tmp_path / "minutes" / "multi-repo-topic" / "learning_notes.md").read_text(encoding="utf-8")
+    assert notes.count("(`lc-dup`)") == 1
 
 
 def test_parse_agy_usage_tsv_extracts_5h_remaining_and_reset() -> None:
