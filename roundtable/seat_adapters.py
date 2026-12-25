@@ -15,14 +15,23 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol
 
+from . import claude_socket
+from .relay import DeliveryUnknownError, RelayError
 
-class DeliveryUnknownError(RuntimeError):
-    """送信要求が到達したか不明な状態。自動再送・自動縮退は厳禁。"""
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+
+
+def _canonical_uuid(raw: str | None) -> str | None:
+    val = (raw or "").strip()
+    if not _UUID_RE.match(val):
+        return None
+    return val.lower()
 
 
 class PreflightUnavailableError(RuntimeError):
@@ -177,7 +186,15 @@ class SeatAdapter(Protocol):
 
     def health(self) -> AdapterHealth: ...
     def usage_status(self) -> UsageHint: ...
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt: ...
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt: ...
 
 
 class _BaseLocalAdapter:
@@ -308,26 +325,25 @@ class AntigravitySeatAdapter(_BaseLocalAdapter):
             pass
         return AdapterHealth(self.provider, self.tier, True, "antigravity-local", "アプリ検出（HTTP未待受時はファイル連携）")
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt:
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
-        if not dry_run:
-            return DispatchReceipt(
-                invocation_id=invocation_id,
-                provider=self.provider,
-                transport=h.transport,
-                tier=self.tier,
-                status="queued_manual",
-                detail="Antigravity 実送信ワーカー未接続のためキュー待機",
-            )
         return DispatchReceipt(
             invocation_id=invocation_id,
             provider=self.provider,
             transport=h.transport,
             tier=self.tier,
             status="queued_manual",
-            detail="Antigravity 席へ準備済み",
+            detail="Antigravity 席へ準備済み" if dry_run else "Antigravity 実送信ワーカー未接続のためキュー待機",
         )
 
 
@@ -357,17 +373,56 @@ class ClaudeSeatAdapter(_BaseLocalAdapter):
         parsed = parse_claude_rate_limits(data)
         return parsed if parsed is not None else super().usage_status()
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt:
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
+        if dry_run:
+            return DispatchReceipt(
+                invocation_id=invocation_id,
+                provider=self.provider,
+                transport="claude-socket",
+                tier=self.tier,
+                status="queued_manual",
+                detail="Claude 席へ準備済み",
+            )
+        session_id = _canonical_uuid(thread_ref)
+        if not session_id:
+            raise PreflightUnavailableError("Claude セッション UUID 未紐付け")
+        try:
+            target = claude_socket.resolve_target(session_id)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            raise PreflightUnavailableError(f"Claude ライブセッション未接続: {exc}") from exc
+        raw_inv = re.sub(r"[^0-9a-f]", "", invocation_id.lower())
+        inv_hex = (raw_inv + uuid.uuid4().hex)[:12]
+        msg_id = f"cc-msg-{uuid.uuid4().hex}"
+        try:
+            claude_socket.issue_receipt(target, inv_hex, "claude", msg_id)
+        except (OSError, ValueError) as exc:
+            raise PreflightUnavailableError(f"Claude 送信前検査失敗: {exc}") from exc
+        try:
+            sent = claude_socket.send(target, instruction, msg_id)
+        except ValueError as exc:
+            raise PreflightUnavailableError(f"Claude 送信前検査失敗: {exc}") from exc
+        except (OSError, TimeoutError) as exc:
+            raise DeliveryUnknownError(f"claude-socket 送信結果が不明: {exc}") from exc
+        if sent.get("state") == "transport-rejected":
+            raise PreflightUnavailableError("claude-socket がフレームを拒否")
         return DispatchReceipt(
             invocation_id=invocation_id,
             provider=self.provider,
             transport="claude-socket",
             tier=self.tier,
-            status="queued_manual",
-            detail="Claude 席へ準備済み" if dry_run else "claude-socket 実送信ワーカー未接続のためキュー待機",
+            status="delivered",
+            detail="claude-socket へフレーム送信済み（応答待機）",
         )
 
 
@@ -505,17 +560,52 @@ class CodexSeatAdapter(_BaseLocalAdapter):
             )
         return super().usage_status()
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt:
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
+        if dry_run:
+            return DispatchReceipt(
+                invocation_id=invocation_id,
+                provider=self.provider,
+                transport="codex-queue",
+                tier=self.tier,
+                status="queued_manual",
+                detail="codex-queue へ準備済み",
+            )
+        tid = _canonical_uuid(thread_ref)
+        if not tid:
+            raise PreflightUnavailableError("Codex スレッド UUID 未紐付け")
+        from .relay_codex import CodexAppServerRelay
+
+        relay = CodexAppServerRelay()
+        seat = {"participant": "codex", "thread_ref": tid, "topic": topic_slug}
+        try:
+            relay.send_existing(seat, instruction)
+        except DeliveryUnknownError:
+            raise
+        except RelayError as exc:
+            msg = str(exc)
+            if "already has an active writer" in msg:
+                raise PreflightUnavailableError("Codex アプリで対象スレッドが編集中（手動貼付へ縮退）") from exc
+            raise PreflightUnavailableError(f"codex app-server 送信失敗: {msg}") from exc
+        finally:
+            relay.close()
         return DispatchReceipt(
             invocation_id=invocation_id,
             provider=self.provider,
-            transport="codex-queue",
+            transport="codex-app-server",
             tier=self.tier,
-            status="queued_manual",
-            detail="codex-queue へ準備済み" if dry_run else "codex-queue 実送信ワーカー未接続のためキュー待機",
+            status="delivered",
+            detail="codex app-server へ送信済み",
         )
 
 
@@ -533,17 +623,52 @@ class AcpSeatAdapter(_BaseLocalAdapter):
             return AdapterHealth(self.provider, self.tier, True, f"{self.provider}-acp", f"{self.provider} ACP/アプリ検出")
         return AdapterHealth(self.provider, self.tier, False, f"{self.provider}-acp", f"{self.provider} 未検出")
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt:
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
+        if dry_run or self.provider != "grok":
+            return DispatchReceipt(
+                invocation_id=invocation_id,
+                provider=self.provider,
+                transport=h.transport,
+                tier=self.tier,
+                status="queued_manual",
+                detail=f"{self.provider} ACP へ準備済み" if dry_run else f"{self.provider} 実送信ワーカー未接続のためキュー待機",
+            )
+        from .relay_grok import GrokAcpRelay
+
+        seat: dict[str, Any] = {"participant": "grok", "topic": topic_slug}
+        if thread_ref and thread_ref.strip():
+            seat["thread_ref"] = thread_ref.strip()
+        relay = GrokAcpRelay()
+        try:
+            relay.send(seat, instruction)
+        except DeliveryUnknownError:
+            raise
+        except RelayError as exc:
+            msg = str(exc)
+            lowered = msg.lower()
+            if any(tok in lowered for tok in ("timeout", "timed out", "eof", "closed", "broken pipe")):
+                raise DeliveryUnknownError(f"grok ACP 送信結果が不明: {msg}") from exc
+            raise PreflightUnavailableError(f"grok ACP 送信失敗: {msg}") from exc
+        finally:
+            relay.close()
         return DispatchReceipt(
             invocation_id=invocation_id,
             provider=self.provider,
-            transport=h.transport,
+            transport="grok-acp",
             tier=self.tier,
-            status="queued_manual",
-            detail=f"{self.provider} ACP へ準備済み" if dry_run else f"{self.provider} ACP 実送信ワーカー未接続のためキュー待機",
+            status="delivered",
+            detail="grok ACP へ送信済み",
         )
 
 
@@ -559,7 +684,15 @@ class ChatGPTShortcutsAdapter(_BaseLocalAdapter):
             return AdapterHealth(self.provider, self.tier, True, "macos-shortcuts", "Shortcuts + ChatGPT.app 利用可能")
         return AdapterHealth(self.provider, self.tier, False, "macos-shortcuts", "Shortcuts または ChatGPT.app 未検出")
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
+    def dispatch(
+        self,
+        *,
+        invocation_id: str,
+        topic_slug: str,
+        instruction: str,
+        dry_run: bool = True,
+        thread_ref: str | None = None,
+    ) -> DispatchReceipt:
         h = self.health()
         if not h.available:
             raise PreflightUnavailableError(h.detail)
@@ -588,6 +721,7 @@ class ManualTier3SeatAdapter(_BaseLocalAdapter):
         topic_slug: str,
         instruction: str,
         dry_run: bool = True,
+        thread_ref: str | None = None,
         target_provider: str | None = None,
         fallback_from: str | None = None,
     ) -> DispatchReceipt:
@@ -658,6 +792,7 @@ class AdapterRegistry:
         topic_slug: str,
         instruction: str,
         dry_run: bool = True,
+        thread_ref: str | None = None,
     ) -> DispatchReceipt:
         adapter = self._adapters.get(provider)
         if adapter is None:
@@ -675,6 +810,7 @@ class AdapterRegistry:
                 topic_slug=topic_slug,
                 instruction=instruction,
                 dry_run=dry_run,
+                thread_ref=thread_ref,
             )
         except DeliveryUnknownError:
             # 鉄則: 送達成否が曖昧なら絶対に自動縮退・自動再送しない

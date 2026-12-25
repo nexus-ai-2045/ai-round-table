@@ -108,6 +108,41 @@ enum SeatStatus: String, Codable, Sendable {
     case error
 }
 
+struct RepoSpecItem: Identifiable, Codable, Equatable, Sendable {
+    let name: String
+    let path: String?
+    var id: String { "\(name):\(path ?? "")" }
+}
+
+struct HandoffRecord: Identifiable, Codable, Sendable {
+    let id: String
+    let specVersion: String
+    let targetRepo: String
+    let worktreeBranch: String
+    let provider: String
+    let stale: Bool
+    let at: String
+}
+
+struct LearningCardRecord: Identifiable, Codable, Sendable {
+    let cardId: String
+    let title: String
+    let status: String
+    let memo: String
+    let at: String
+    var id: String { cardId }
+}
+
+struct TopicDetailResponse: Codable, Sendable {
+    let ok: Bool
+    let slug: String
+    let latestSpecVersion: String?
+    let latestSpecMarkdown: String
+    let handoffs: [HandoffRecord]
+    let learningCards: [LearningCardRecord]
+    let staleCount: Int
+}
+
 struct DiscoveredSession: Identifiable, Codable, Sendable {
     let provider: String
     let threadRef: String
@@ -540,6 +575,43 @@ struct DeckState: Codable, Sendable {
                 AelRepoResult(repo: "ai-round-table", status: "passed", detail: "ok", dirty: false, diagnosticCount: 0),
                 AelRepoResult(repo: "nexus_ai", status: "not_configured", detail: ".ael/ 未構成", dirty: false, diagnosticCount: nil)
             ]
+        )
+    }
+
+    static func detailFixture() -> TopicDetailResponse {
+        TopicDetailResponse(
+            ok: true,
+            slug: "roundtable-deck-v3",
+            latestSpecVersion: "v2",
+            latestSpecMarkdown: "# Adopted Spec v2\n- ローカル Bearer トークン認証を必須化\n- ClaimBeforeSend と AtMostOneSend を形式検証で保証\n- 未取得残量は 0% ではなく -- で表示",
+            handoffs: [
+                HandoffRecord(
+                    id: "handoff-demo1",
+                    specVersion: "v1",
+                    targetRepo: "ai-round-table",
+                    worktreeBranch: "feat/deck-v1",
+                    provider: "codex",
+                    stale: true,
+                    at: "2026-12-26T06:00:00Z"
+                )
+            ],
+            learningCards: [
+                LearningCardRecord(
+                    cardId: "lc-claim",
+                    title: "ClaimBeforeSend（送信前予約）",
+                    status: "understood",
+                    memo: "クラッシュ時の二重送信を構造で防ぐ",
+                    at: "2026-12-26T07:00:00Z"
+                ),
+                LearningCardRecord(
+                    cardId: "lc-ael",
+                    title: "複数リポ AEL 厳格集約",
+                    status: "queued_for_later",
+                    memo: "incomplete と passed_dirty の区別",
+                    at: "2026-12-26T07:10:00Z"
+                )
+            ],
+            staleCount: 1
         )
     }
 }

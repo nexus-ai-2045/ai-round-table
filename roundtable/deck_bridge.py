@@ -28,6 +28,7 @@ from .neku_mode import build_role_packets, check_ael_spec, check_multi_repo_ael
 from .paths import topic_dir, validate_slug
 from .read_model import export_topic
 from .roundtable_os import (
+    _update_journal,
     adopt_spec,
     bind_seat_session,
     build_relay_packets,
@@ -213,11 +214,12 @@ def build_deck_state(
                 raw_seats_meta = {}
 
             raw_repos = journal_meta.get("repos")
-            topic_repos = (
-                [str(r) for r in raw_repos if str(r).strip()]
-                if isinstance(raw_repos, list) and raw_repos
-                else [root.name]
+            parsed_repos = (
+                [str(r).strip() for r in raw_repos if str(r).strip()]
+                if isinstance(raw_repos, list)
+                else []
             )
+            topic_repos = parsed_repos if parsed_repos else [root.name]
             raw_specs = journal_meta.get("repo_specs")
             topic_repo_specs = (
                 [s for s in raw_specs if isinstance(s, dict)]
@@ -351,6 +353,59 @@ def build_deck_state(
     }
 
 
+def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
+    """折りたたみ詳細ドロワー向けに最新 Spec 本文・受渡履歴・学習カード棚を返す。"""
+    clean_slug = validate_slug(slug)
+    tdir = topic_dir(root, clean_slug)
+    journal_path = tdir / "journal.json"
+    if not journal_path.exists():
+        raise ValueError(f"unknown topic: {clean_slug}")
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    actions = journal.get("human_actions") or []
+    adopts = [a for a in actions if a.get("action") == "workspace.adopt"]
+    latest_spec_ver = str(adopts[-1].get("spec_version")) if adopts else None
+    latest_spec_md = ""
+    if latest_spec_ver:
+        spec_path = tdir / "specs" / f"spec_{latest_spec_ver}.md"
+        if spec_path.is_file():
+            latest_spec_md = spec_path.read_text(encoding="utf-8")[:12000]
+
+    handoffs = [
+        {
+            "id": str(a.get("id") or ""),
+            "specVersion": str(a.get("spec_version") or ""),
+            "targetRepo": str(a.get("target_repo") or ""),
+            "worktreeBranch": str(a.get("worktree_branch") or ""),
+            "provider": str(a.get("provider") or ""),
+            "stale": bool(latest_spec_ver and a.get("spec_version") != latest_spec_ver),
+            "at": str(a.get("at") or ""),
+        }
+        for a in actions
+        if a.get("action") == "workspace.handoff_impl"
+    ]
+    learn_by_card: dict[str, dict[str, Any]] = {}
+    for a in actions:
+        if a.get("action") == "workspace.learn" and a.get("card_id"):
+            cid = str(a["card_id"])
+            learn_by_card[cid] = {
+                "cardId": cid,
+                "title": str(a.get("title") or cid),
+                "status": str(a.get("status") or ""),
+                "memo": str(a.get("memo") or ""),
+                "at": str(a.get("at") or ""),
+            }
+    summary = summarize_topic_os_state(root, clean_slug)
+    return {
+        "ok": True,
+        "slug": clean_slug,
+        "latestSpecVersion": latest_spec_ver,
+        "latestSpecMarkdown": latest_spec_md,
+        "handoffs": list(reversed(handoffs)),
+        "learningCards": list(learn_by_card.values()),
+        "staleCount": summary["stale_results_count"],
+    }
+
+
 def enqueue_deck_dispatch(
     root: Path,
     payload: dict[str, Any],
@@ -358,10 +413,11 @@ def enqueue_deck_dispatch(
     registry: AdapterRegistry | None = None,
     nmg_bridge: NexusMemoryGraphBridge | None = None,
 ) -> dict[str, Any]:
-    """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録する。"""
+    """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録・実送信する。"""
     raw_slug = str(payload.get("topicSlug") or "").strip()
     prompt = str(payload.get("prompt") or "").strip()
     mode = str(payload.get("mode") or "設計").strip()
+    dry_run = bool(payload.get("dryRun", True))
     providers = payload.get("providers") or []
     try:
         slug = validate_slug(raw_slug)
@@ -383,6 +439,45 @@ def enqueue_deck_dispatch(
     nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
     knowledge = nmg.search_knowledge(prompt[:200])
 
+    tdir = topic_dir(root, slug)
+    thread_refs: dict[str, str] = {}
+    seats_path = tdir / "seats.json"
+    if seats_path.exists():
+        try:
+            loaded_seats = json.loads(seats_path.read_text(encoding="utf-8"))
+            if isinstance(loaded_seats, dict):
+                for s in loaded_seats.values():
+                    if not isinstance(s, dict):
+                        continue
+                    part = str(s.get("participant") or "").strip().lower()
+                    ref = s.get("thread_ref") or s.get("conversation_id")
+                    if part and isinstance(ref, str) and ref.strip():
+                        thread_refs[part] = ref.strip()
+        except (OSError, ValueError):
+            thread_refs = {}
+
+    raw_idemp = str(payload.get("idempotencyKey") or "").strip()
+    idempotency_key = raw_idemp[:64] if raw_idemp else ""
+
+    # 破損キューファイルがある場合は送信予約・実送信に入る前に fail-closed で停止する
+    queue_dir = tdir / "scratch"
+    queue_path = queue_dir / "deck_dispatch_queue.json"
+    if queue_path.exists():
+        try:
+            pre_loaded = json.loads(queue_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {
+                "ok": False,
+                "status_code": 500,
+                "message": "ディスパッチキューファイルが破損しているため安全停止しました（上書き防止）",
+            }
+        if not isinstance(pre_loaded, list):
+            return {
+                "ok": False,
+                "status_code": 500,
+                "message": "ディスパッチキューの形式が不正なため安全停止しました（上書き防止）",
+            }
+
     plan = build_role_packets(
         topic_slug=slug,
         prompt=prompt,
@@ -391,17 +486,60 @@ def enqueue_deck_dispatch(
         repos=[root.name],
     )
 
+    # ClaimBeforeSend + AtMostOneSend: 実送信時は FileLock 下で重複検査と予約 claim 作成を原子的に行う
+    inv_ids = [f"deck-{uuid.uuid4().hex[:8]}" for _ in plan["packets"]]
+    if not dry_run:
+        def _reserve_claims(_tdir: Path, journal: dict[str, Any]) -> bool:
+            invs = journal.setdefault("invocations", {})
+            if idempotency_key and any(
+                isinstance(v, dict) and v.get("idempotency_key") == idempotency_key
+                for v in invs.values()
+            ):
+                return False
+            cur_round = int(journal.get("round") or 1)
+            for pkt, inv_id in zip(plan["packets"], inv_ids):
+                claim_field = (
+                    "codex_send_claim" if pkt["provider"] == "codex"
+                    else "grok_send_claim" if pkt["provider"] == "grok"
+                    else "claude_send_claim" if pkt["provider"] == "claude"
+                    else "antigravity_send_claim"
+                )
+                rec_entry: dict[str, Any] = {
+                    "participant": pkt["provider"],
+                    "round": cur_round,
+                    "state": "prepared",
+                    claim_field: True,
+                }
+                if idempotency_key:
+                    rec_entry["idempotency_key"] = idempotency_key
+                invs[inv_id] = rec_entry
+            return True
+
+        reserved = _update_journal(
+            root,
+            slug,
+            _reserve_claims,
+            commit_message=f"roundtable-os: claim before send ({slug})",
+        )
+        if not reserved:
+            return {
+                "ok": False,
+                "status_code": 409,
+                "message": "同一 idempotencyKey の依頼は既に予約・送信済みです（二重送信防止）",
+            }
+
     receipts: list[dict[str, Any]] = []
-    for pkt in plan["packets"]:
-        inv_id = f"deck-{uuid.uuid4().hex[:8]}"
+    unknown_receipts: list[dict[str, Any]] = []
+    for pkt, inv_id in zip(plan["packets"], inv_ids):
         rec = reg.dispatch_with_safe_fallback(
             provider=pkt["provider"],
             invocation_id=inv_id,
             topic_slug=slug,
             instruction=pkt["instruction"],
-            dry_run=True,
+            dry_run=dry_run,
+            thread_ref=thread_refs.get(pkt["provider"]),
         )
-        receipts.append({
+        row = {
             "invocation_id": rec.invocation_id,
             "provider": rec.provider,
             "transport": rec.transport,
@@ -409,9 +547,11 @@ def enqueue_deck_dispatch(
             "status": rec.status,
             "detail": rec.detail,
             "fallback_from": rec.fallback_from,
-        })
+        }
+        receipts.append(row)
+        if rec.status == "delivery-unknown":
+            unknown_receipts.append(row)
 
-    tdir = topic_dir(root, slug)
     queue_dir = tdir / "scratch"
     queue_dir.mkdir(parents=True, exist_ok=True)
     queue_path = queue_dir / "deck_dispatch_queue.json"
@@ -421,6 +561,8 @@ def enqueue_deck_dispatch(
         "queued_at": datetime.now(timezone.utc).isoformat(),
         "topic_slug": slug,
         "mode": plan["mode_label"],
+        "dry_run": dry_run,
+        "idempotency_key": idempotency_key or None,
         "pstack_flow": plan["pstack_flow"],
         "require_decision_gate": plan["require_decision_gate"],
         "require_ael_check": plan["require_ael_check"],
@@ -430,7 +572,7 @@ def enqueue_deck_dispatch(
         "providers": clean_providers,
         "role_packets": plan["packets"],
         "receipts": receipts,
-        "status": "queued",
+        "status": "delivery-unknown" if unknown_receipts else ("dispatched" if not dry_run else "queued"),
     }
 
     with FileLock(lock_path):
@@ -454,10 +596,52 @@ def enqueue_deck_dispatch(
         existing.append(entry)
         atomic_write(queue_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
 
+    if not dry_run:
+        def _finalize_claims(_tdir: Path, journal: dict[str, Any]) -> None:
+            invs = journal.setdefault("invocations", {})
+            cur_round = int(journal.get("round") or 1)
+            for row in receipts:
+                inv_id = row["invocation_id"]
+                existing_inv = dict(invs.get(inv_id) or {"participant": row["provider"], "round": cur_round})
+                if row["status"] == "delivery-unknown":
+                    existing_inv["state"] = "delivery-unknown"
+                    existing_inv["detail"] = row["detail"]
+                elif row["status"] == "delivered":
+                    existing_inv["state"] = "delivered"
+                    existing_inv["detail"] = row["detail"]
+                else:
+                    # 予約前または未送信確定で Tier3 手動待機に落ちた場合は claim を外す
+                    for ck in ("codex_send_claim", "grok_send_claim", "claude_send_claim", "antigravity_send_claim"):
+                        existing_inv.pop(ck, None)
+                    existing_inv["state"] = "prepared"
+                    existing_inv["detail"] = row["detail"]
+                invs[inv_id] = existing_inv
+
+        _update_journal(
+            root,
+            slug,
+            _finalize_claims,
+            commit_message=f"roundtable-os: finalize dispatch ({slug})",
+        )
+
+    if unknown_receipts:
+        return {
+            "ok": True,
+            "message": f"{len(unknown_receipts)}席で送達不明を検知。自動再送を停止し確認ゲートを起動しました",
+            "receipts": receipts,
+            "deliveryUnknownCount": len(unknown_receipts),
+        }
+
+    delivered_n = sum(1 for r in receipts if r["status"] == "delivered")
+    if not dry_run and delivered_n > 0:
+        msg = f"{delivered_n}席へ実送信 / {len(receipts) - delivered_n}席をキュー待機へ記録しました"
+    else:
+        msg = f"{len(clean_providers)}席向けの依頼をキューへ記録しました"
     return {
         "ok": True,
-        "message": f"{len(clean_providers)}席向けの依頼をキューへ記録しました",
+        "message": msg,
         "receipts": receipts,
+        "deliveryUnknownCount": 0,
     }
 
 
@@ -545,6 +729,14 @@ def make_handler(
                 return
             if parsed.path == "/api/usage":
                 self._send_json(200, {"ok": True, "usages": reg.list_usage()})
+                return
+            if parsed.path == "/api/topic-detail":
+                qs = parse_qs(parsed.query)
+                slug = (qs.get("slug") or [""])[0]
+                try:
+                    self._send_json(200, build_topic_detail(root, slug))
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
                 return
             if parsed.path == "/api/discover-sessions":
                 qs = parse_qs(parsed.query)
@@ -662,7 +854,21 @@ def make_handler(
                         constraints=payload.get("constraints") or [],
                     )
                     sync_res = sqlew.sync_decision(record)
-                    ael_res = check_ael_spec(root)
+                    repo_specs: list[dict[str, Any]] = []
+                    jp = topic_dir(root, validate_slug(slug)) / "journal.json"
+                    if jp.exists():
+                        try:
+                            loaded_j = json.loads(jp.read_text(encoding="utf-8"))
+                            if isinstance(loaded_j, dict) and isinstance(loaded_j.get("repo_specs"), list):
+                                repo_specs = [s for s in loaded_j["repo_specs"] if isinstance(s, dict)]
+                        except (OSError, ValueError):
+                            repo_specs = []
+                    has_any_path = any(isinstance(s.get("path"), str) and s["path"].strip() for s in repo_specs)
+                    ael_res = (
+                        check_multi_repo_ael(repo_specs)
+                        if has_any_path
+                        else _normalize_single_ael_result(check_ael_spec(root))
+                    )
                     self._send_json(200, {
                         "ok": True,
                         "decision": record,

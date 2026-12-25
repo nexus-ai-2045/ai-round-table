@@ -180,7 +180,7 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             payload: BridgeCreateTopicPayload(
                 slug: "e2e-created-topic",
                 title: "E2E新規話題",
-                repos: ["ai-round-table", "nexus_ai"],
+                repos: [RepoSpecItem(name: "ai-round-table", path: nil), RepoSpecItem(name: "nexus_ai", path: nil)],
                 providers: ["antigravity", "claude", "codex"]
             )
         )
@@ -206,6 +206,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
     var window: NSWindow?
     var activeViewModel: DeckViewModel?
     private var resizeDebounceWorkItem: DispatchWorkItem?
+    private var pollTimer: Timer?
 
     init(config: CLIConfig) {
         self.config = config
@@ -261,7 +262,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, let win = self.window else { return }
                 self.magnet.dockLeft(window: win, widthMode: mode)
             },
-            onDispatchPrompt: { [weak self] prompt, mode, selectedTargets, completion in
+            onDispatchPrompt: { [weak self] prompt, mode, selectedTargets, dryRun, completion in
                 guard let self else {
                     completion(false)
                     return
@@ -273,13 +274,16 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 let slug = viewModel.state.activeSession?.slug ?? ""
+                let idemKey = "ui-\(UUID().uuidString.prefix(12))"
                 Task { @MainActor in
                     let res = await self.bridge.dispatch(
                         BridgeDispatchPayload(
                             topicSlug: slug,
                             mode: mode.rawValue,
                             prompt: prompt,
-                            providers: targets
+                            providers: targets,
+                            dryRun: dryRun,
+                            idempotencyKey: idemKey
                         )
                     )
                     if res.ok, let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
@@ -287,16 +291,16 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     }
                     viewModel.state.magnetStatusText = res.message
                     completion(res.ok)
-                    print("[Bridge] dispatch ok=\(res.ok) msg=\(res.message)")
+                    print("[Bridge] dispatch ok=\(res.ok) dryRun=\(dryRun) msg=\(res.message)")
                 }
             },
-            onCreateTopic: { [weak self] title, repos in
+            onCreateTopic: { [weak self] title, repoSpecs in
                 guard let self else { return }
                 let safeSlug = normalizeTopicSlug(title)
                 Task { @MainActor in
                     let ok = await self.bridge.postSimple(
                         path: "api/topics",
-                        payload: BridgeCreateTopicPayload(slug: safeSlug, title: title, repos: repos, providers: ["antigravity", "claude", "codex", "grok"])
+                        payload: BridgeCreateTopicPayload(slug: safeSlug, title: title, repos: repoSpecs, providers: ["antigravity", "claude", "codex", "grok"])
                     )
                     if ok, let live = await self.bridge.fetchState(activeSlug: safeSlug), !live.sessions.isEmpty {
                         self.applyLiveState(live, to: viewModel, preferredSlug: safeSlug)
@@ -386,6 +390,70 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         viewModel.state.magnetStatusText = "席紐付けに失敗しました"
                     }
                 }
+            },
+            onLoadTopicDetail: { [weak self] slug in
+                guard let self else { return }
+                Task { @MainActor in
+                    viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                }
+            },
+            onHandoffImpl: { [weak self] branch, scope in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                let repo = viewModel.state.activeSession?.repos.first ?? slug
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/handoff-impl",
+                        payload: BridgeHandoffPayload(
+                            topicSlug: slug,
+                            targetRepo: repo,
+                            worktreeBranch: branch,
+                            provider: "codex",
+                            allowedScope: scope,
+                            acceptanceCriteria: ["pytest", "formal_verify"]
+                        )
+                    )
+                    if ok {
+                        viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                        viewModel.state.magnetStatusText = "受渡しを記録: \(branch)"
+                    } else {
+                        viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
+                    }
+                }
+            },
+            onRecordLearning: { [weak self] title, status, memo in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                let cid = "lc-\(UUID().uuidString.prefix(8).lowercased())"
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/learn",
+                        payload: BridgeLearnPayload(topicSlug: slug, cardId: cid, title: title, status: status, memo: memo)
+                    )
+                    if ok {
+                        viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                        viewModel.state.magnetStatusText = "学習カードを記録: \(title)"
+                    } else {
+                        viewModel.state.magnetStatusText = "学習カード記録に失敗"
+                    }
+                }
+            },
+            onCopyPrompt: { text in
+                let pb = NSPasteboard.general
+                pb.clearContents()
+                pb.setString(text, forType: .string)
+                viewModel.state.magnetStatusText = "クリップボードへコピーしました（手動貼付用）"
+            },
+            onPickRepoFolder: {
+                let panel = NSOpenPanel()
+                panel.canChooseDirectories = true
+                panel.canChooseFiles = false
+                panel.allowsMultipleSelection = false
+                panel.prompt = "追加"
+                if panel.runModal() == .OK, let url = panel.url {
+                    return RepoSpecItem(name: url.lastPathComponent, path: url.path)
+                }
+                return nil
             }
         )
 
@@ -394,6 +462,8 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let live = await self.bridge.fetchState() {
                 if !live.sessions.isEmpty {
                     self.applyLiveState(live, to: viewModel)
+                    let repo = viewModel.state.activeSession?.repos.first
+                    viewModel.discoveredSessions = await self.bridge.discoverSessions(repo: repo)
                 } else {
                     viewModel.state.bridgeConnected = true
                     viewModel.state.magnetStatusText = "SSOT接続済み（議題未作成のためプレビュー表示）"
@@ -401,6 +471,17 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             } else {
                 viewModel.state.bridgeConnected = false
                 viewModel.state.magnetStatusText = "オフラインプレビュー（ブリッジ未起動）"
+            }
+        }
+
+        // 15秒間隔の軽量ポーリングで最新状態を自動同期（UI状態・選択話題は維持）
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, let vm = self.activeViewModel else { return }
+                let slug = vm.state.activeSession?.slug
+                if let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
+                    self.applyLiveState(live, to: vm, preferredSlug: slug)
+                }
             }
         }
 
@@ -422,6 +503,11 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         magnet.dockLeft(window: panel, widthMode: viewModel.state.widthMode)
         self.window = panel
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 
     func windowDidResize(_ notification: Notification) {
@@ -446,6 +532,10 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let state = DeckState.fixture(fixture)
         let size = NSSize(width: state.widthMode.fallbackWidth, height: 780)
         let viewModel = DeckViewModel(state: state)
+        if fixture == "detail_drawer" {
+            viewModel.showDetailDrawer = true
+            viewModel.topicDetail = DeckState.detailFixture()
+        }
         let hostingView = NSHostingView(rootView: DeckRootView(viewModel: viewModel).frame(width: size.width, height: size.height))
         hostingView.frame = NSRect(origin: .zero, size: size)
         hostingView.appearance = NSAppearance(named: .darkAqua)

@@ -116,6 +116,29 @@ bound = api_call("POST", "/api/bind-seat", {
 assert bound["ok"] is True
 coll = api_call("POST", "/api/collect", {"topicSlug": "e2e-created-topic"})
 assert coll["ok"] is True
+detail = api_call("GET", "/api/topic-detail?slug=e2e-topic")
+assert detail["ok"] is True and detail["latestSpecVersion"] == "v1"
+
+# AtMostOneSend: 同一 idempotencyKey の二重送信は HTTP 409 で拒否されること
+first_disp = api_call("POST", "/api/dispatch", {
+    "topicSlug": "e2e-created-topic", "prompt": "dup test", "providers": ["claude"],
+    "dryRun": False, "idempotencyKey": "e2e-idem-1",
+})
+assert first_disp["ok"] is True
+dup_req = urllib.request.Request(
+    f"http://127.0.0.1:{port}/api/dispatch",
+    data=json.dumps({
+        "topicSlug": "e2e-created-topic", "prompt": "dup test", "providers": ["claude"],
+        "dryRun": False, "idempotencyKey": "e2e-idem-1",
+    }).encode("utf-8"),
+    headers={"X-Roundtable-Token": token, "Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(dup_req, timeout=3)
+    raise AssertionError("expected 409 duplicate idempotencyKey")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 409, f"expected 409, got {exc.code}"
 
 # E2E 新規話題は git root として commit 済みなので Journal.load で LedgerDirtyError が起きないこと
 from roundtable.journal import Journal
