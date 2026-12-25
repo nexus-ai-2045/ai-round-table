@@ -7,7 +7,10 @@
 from __future__ import annotations
 
 import argparse
+import hmac
 import json
+import os
+import secrets
 import threading
 import time
 import uuid
@@ -20,11 +23,12 @@ from urllib.parse import parse_qs, urlsplit
 from .atomicio import atomic_write
 from .filelock import FileLock
 from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
-from .neku_mode import build_role_packets, check_ael_spec
+from .neku_mode import build_role_packets, check_ael_spec, check_multi_repo_ael
 from .paths import topic_dir, validate_slug
 from .read_model import export_topic
 from .roundtable_os import (
     adopt_spec,
+    bind_seat_session,
     build_relay_packets,
     create_topic_workspace,
     prepare_worktree_handoff,
@@ -32,6 +36,7 @@ from .roundtable_os import (
     summarize_topic_os_state,
 )
 from .seat_adapters import AdapterRegistry
+from .session_collector import collect_topic_responses, discover_local_sessions
 
 _PROVIDER_LABELS = {
     "antigravity": ("Antigravity", "司令塔・統合"),
@@ -45,11 +50,24 @@ _PROVIDER_LABELS = {
 
 _AEL_CACHE_LOCK = threading.Lock()
 _AEL_CACHE: dict[str, tuple[float, dict[str, Any]]] = {}
+_AEL_REFRESHING: set[str] = set()
 _AEL_CACHE_TTL_S = 60.0
+_ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_EXCLUDED_DISPATCH_PROVIDERS = frozenset({"chrome"})
+
+
+def _extract_hostname(host_header: str) -> str:
+    raw = (host_header or "").strip()
+    if not raw:
+        return ""
+    if raw.startswith("["):
+        end = raw.find("]")
+        return raw[1:end].lower() if end != -1 else raw.lower()
+    return raw.split(":", 1)[0].lower()
 
 
 def _get_cached_ael_status(root: Path) -> dict[str, Any]:
-    """/api/state をブロックしないよう .ael/ 未構成は即返却し、存在時は TTL キャッシュする。"""
+    """/api/state をブロックしないよう .ael/ 未構成は即返却し、更新中も直前の有効値を維持する。"""
     if not (root / ".ael").exists():
         return {"status": "not_configured", "detail": ".ael/ 未構成"}
     key = str(root.resolve())
@@ -58,15 +76,75 @@ def _get_cached_ael_status(root: Path) -> dict[str, Any]:
         cached = _AEL_CACHE.get(key)
         if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
             return cached[1]
-        _AEL_CACHE[key] = (now, {"status": "checking", "detail": "非同期検査中"})
+        if key in _AEL_REFRESHING:
+            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中"}
+        _AEL_REFRESHING.add(key)
 
     def _runner() -> None:
-        res = check_ael_spec(root)
+        try:
+            res = check_ael_spec(root)
+        except Exception as exc:  # pragma: no cover - defensive guard
+            res = {"status": "error", "detail": str(exc)}
         with _AEL_CACHE_LOCK:
             _AEL_CACHE[key] = (time.monotonic(), res)
+            _AEL_REFRESHING.discard(key)
 
     threading.Thread(target=_runner, daemon=True).start()
     return cached[1] if cached else {"status": "checking", "detail": "非同期検査中"}
+
+
+def _get_cached_multi_ael_status(root: Path, repo_specs: list[dict[str, Any]]) -> dict[str, Any]:
+    """対象リポ群の .ael/ を非同期 TTL キャッシュ付きで並列検査する。"""
+    configured_specs = [
+        s for s in repo_specs
+        if isinstance(s.get("path"), str) and s["path"].strip()
+    ]
+    if not configured_specs:
+        return _get_cached_ael_status(root)
+    cache_key = "multi:" + json.dumps(
+        sorted((str(s.get("name") or ""), str(s.get("path") or "")) for s in configured_specs),
+        ensure_ascii=False,
+    )
+    now = time.monotonic()
+    with _AEL_CACHE_LOCK:
+        cached = _AEL_CACHE.get(cache_key)
+        if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
+            return cached[1]
+        if cache_key in _AEL_REFRESHING:
+            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
+        _AEL_REFRESHING.add(cache_key)
+
+    def _runner() -> None:
+        try:
+            res = check_multi_repo_ael(configured_specs)
+        except Exception as exc:  # pragma: no cover - defensive guard
+            res = {"status": "error", "detail": str(exc), "repos": []}
+        with _AEL_CACHE_LOCK:
+            _AEL_CACHE[cache_key] = (time.monotonic(), res)
+            _AEL_REFRESHING.discard(cache_key)
+
+    threading.Thread(target=_runner, daemon=True).start()
+    return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
+
+
+def _read_collected_opinions(tdir: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    path = tdir / "scratch" / "collected_opinions.json"
+    if not path.exists():
+        return {}, []
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}, []
+    if not isinstance(data, dict):
+        return {}, []
+    by_seat: dict[str, dict[str, Any]] = {}
+    for item in data.get("collected") or []:
+        if isinstance(item, dict):
+            sid = str(item.get("seatId") or "").strip()
+            if sid:
+                by_seat[sid] = item
+    diffs = [str(d) for d in (data.get("differences") or []) if str(d).strip()]
+    return by_seat, diffs
 
 
 def _map_state(raw_state: str) -> str:
@@ -99,6 +177,8 @@ def build_deck_state(
                 continue
 
             os_summary = summarize_topic_os_state(root, slug)
+            tdir = root / "minutes" / slug
+            collected_by_seat, comparison_notes = _read_collected_opinions(tdir)
             threads: list[dict[str, Any]] = []
             inv_by_participant: dict[str, list[dict[str, Any]]] = {}
             for inv in exported.get("invocations", []):
@@ -115,12 +195,27 @@ def build_deck_state(
                 else:
                     provider = "claude"
                 part_key = str(seat.get("participant") or provider)
+                seat_id = str(seat.get("id") or f"{slug}-{part_key}")
                 invs = inv_by_participant.get(part_key, [])
                 latest_state = str(invs[-1].get("state")) if invs else "idle"
+                collected_item = collected_by_seat.get(seat_id)
+                has_collected = collected_item is not None
                 mapped = _map_state(latest_state)
+                if mapped == "idle" and has_collected:
+                    mapped = "done"
                 _, default_role = _PROVIDER_LABELS[provider]
+                if collected_item:
+                    display_summary = str(collected_item.get("summary") or "")
+                    key_points = [str(kp) for kp in (collected_item.get("keyPoints") or [])[:3]]
+                    answer_updated_at = collected_item.get("updatedAt")
+                else:
+                    display_summary = (
+                        f"状態: {latest_state}" if latest_state != "idle" else "未回収（セッション紐付け後に収集）"
+                    )
+                    key_points = []
+                    answer_updated_at = None
                 threads.append({
-                    "id": str(seat.get("id") or f"{slug}-{part_key}"),
+                    "id": seat_id,
                     "provider": provider,
                     "role": default_role,
                     "title": str(seat.get("title") or part_key),
@@ -128,43 +223,93 @@ def build_deck_state(
                     "status": mapped,
                     "updatedAgo": f"R{exported['topic'].get('round') or 1}",
                     "isSubthread": False,
-                    "summary": f"状態: {latest_state} / transport: {seat.get('transport') or 'manual'}",
+                    "summary": display_summary,
+                    "keyPoints": key_points,
+                    "hasCollectedAnswer": has_collected,
+                    "answerUpdatedAt": answer_updated_at,
                     "windowHint": seat.get("window_hint") or seat.get("title") or root.name,
                     "threadRef": seat.get("conversation_id") or seat.get("thread_ref"),
                 })
 
+            journal_meta: dict[str, Any] = {}
+            try:
+                jp = tdir / "journal.json"
+                if jp.exists():
+                    loaded_j = json.loads(jp.read_text(encoding="utf-8"))
+                    if isinstance(loaded_j, dict):
+                        journal_meta = loaded_j
+            except (OSError, ValueError):
+                journal_meta = {}
+
+            raw_repos = journal_meta.get("repos")
+            topic_repos = (
+                [str(r) for r in raw_repos if str(r).strip()]
+                if isinstance(raw_repos, list) and raw_repos
+                else [root.name]
+            )
+            raw_specs = journal_meta.get("repo_specs")
+            topic_repo_specs = (
+                [s for s in raw_specs if isinstance(s, dict)]
+                if isinstance(raw_specs, list)
+                else [{"name": r, "path": None} for r in topic_repos]
+            )
+            topic_title = str(journal_meta.get("title") or slug).strip() or slug
+
             has_unknown = any(t["status"] == "waitingHuman" for t in threads)
+            done_count = sum(1 for t in threads if t["status"] == "done")
+            collected_count = sum(1 for t in threads if t["hasCollectedAnswer"])
+            ready_count = max(done_count, collected_count)
             running_count = sum(1 for t in threads if t["status"] == "running")
             stale_count = os_summary["stale_results_count"]
             spec_tag = f" ({os_summary['latest_spec_version']})" if os_summary["latest_spec_version"] else ""
+            delivery_gate_reason = (
+                "送達不明または確認待ちの席があります。自動再送は停止中です。内容を確認・照合してください。"
+                if has_unknown else None
+            )
+            adopt_gate_ready = ready_count >= 1
+            adopt_gate_summary = (
+                f"{collected_count}席の回答を回収済み。案を比較・採用して Spec を確定できます。"
+                if collected_count >= 1
+                else (
+                    f"{done_count}席の回答が確定済みです。案を比較・採用して Spec を確定できます。"
+                    if done_count >= 1 else None
+                )
+            )
             phase_label = (
                 f"版ズレ検知 {stale_count}件" if stale_count > 0
-                else "判断ゲート待ち" if has_unknown
+                else "送達確認待ち" if has_unknown
                 else f"{running_count}席 稼働中{spec_tag}" if running_count > 0
+                else f"採用判断可能{spec_tag}" if adopt_gate_ready
                 else f"合議待機中{spec_tag}"
-            )
-            gate_reason = (
-                "送達不明または確認待ちの席があります。内容を確認してから次へ進んでください。"
-                if has_unknown else None
             )
 
             sessions.append({
                 "id": f"sess-{slug}",
                 "slug": slug,
-                "title": slug,
-                "repos": [root.name],
+                "title": topic_title,
+                "repos": topic_repos,
+                "repoSpecs": topic_repo_specs,
                 "mode": "設計",
                 "phaseLabel": phase_label,
-                "gateReason": gate_reason,
+                "gateReason": delivery_gate_reason,
+                "deliveryGateReason": delivery_gate_reason,
+                "adoptGateReady": adopt_gate_ready,
+                "adoptGateSummary": adopt_gate_summary,
+                "comparisonNotes": comparison_notes,
+                "collectedCount": collected_count,
+                "latestSpecVersion": os_summary["latest_spec_version"],
                 "threads": threads,
             })
 
-    chosen_id = (
-        f"sess-{active_slug}"
-        if active_slug and any(s["slug"] == active_slug for s in sessions)
-        else (sessions[0]["id"] if sessions else "")
+    chosen_session = (
+        next((s for s in sessions if s["slug"] == active_slug), None)
+        if active_slug else None
+    ) or (sessions[0] if sessions else None)
+    chosen_id = chosen_session["id"] if chosen_session else ""
+    ael_info = _get_cached_multi_ael_status(
+        root,
+        chosen_session.get("repoSpecs", []) if chosen_session else [],
     )
-    ael_info = _get_cached_ael_status(root)
     ael_label = f"AEL: {ael_info['status']}"
 
     return {
@@ -177,6 +322,7 @@ def build_deck_state(
         "bridgeConnected": True,
         "magnetStatusText": "右スナップ待機中",
         "aelStatusLabel": ael_label,
+        "aelRepoResults": ael_info.get("repos") or [],
     }
 
 
@@ -199,7 +345,14 @@ def enqueue_deck_dispatch(
     if not prompt:
         return {"ok": False, "message": "prompt が空です"}
     if not isinstance(providers, list) or not providers:
-        return {"ok": False, "message": "送信先プロバイダが未指定です"}
+        return {"ok": False, "status_code": 400, "message": "送信先プロバイダが未指定です"}
+    clean_providers = [
+        str(p).strip().lower()
+        for p in providers
+        if str(p).strip() and str(p).strip().lower() not in _EXCLUDED_DISPATCH_PROVIDERS
+    ]
+    if not clean_providers:
+        return {"ok": False, "status_code": 400, "message": "送信可能な AI 席が指定されていません（Chrome は除外）"}
 
     reg = registry or AdapterRegistry()
     nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
@@ -209,7 +362,7 @@ def enqueue_deck_dispatch(
         topic_slug=slug,
         prompt=prompt,
         mode_name=mode,
-        providers=[str(p) for p in providers],
+        providers=clean_providers,
         repos=[root.name],
     )
 
@@ -249,7 +402,7 @@ def enqueue_deck_dispatch(
         "external_knowledge_status": knowledge.status,
         "external_refs": knowledge.hits,
         "prompt": prompt,
-        "providers": [str(p) for p in providers],
+        "providers": clean_providers,
         "role_packets": plan["packets"],
         "receipts": receipts,
         "status": "queued",
@@ -260,16 +413,25 @@ def enqueue_deck_dispatch(
         if queue_path.exists():
             try:
                 loaded = json.loads(queue_path.read_text(encoding="utf-8"))
-                if isinstance(loaded, list):
-                    existing = loaded
             except (OSError, ValueError):
-                existing = []
+                return {
+                    "ok": False,
+                    "status_code": 500,
+                    "message": "ディスパッチキューファイルが破損しているため安全停止しました（上書き防止）",
+                }
+            if not isinstance(loaded, list):
+                return {
+                    "ok": False,
+                    "status_code": 500,
+                    "message": "ディスパッチキューの形式が不正なため安全停止しました（上書き防止）",
+                }
+            existing = loaded
         existing.append(entry)
         atomic_write(queue_path, json.dumps(existing, ensure_ascii=False, indent=2) + "\n")
 
     return {
         "ok": True,
-        "message": f"{len(providers)}席向けの依頼をキューへ記録しました",
+        "message": f"{len(clean_providers)}席向けの依頼をキューへ記録しました",
         "receipts": receipts,
     }
 
@@ -280,10 +442,12 @@ def make_handler(
     registry: AdapterRegistry | None = None,
     nmg_bridge: NexusMemoryGraphBridge | None = None,
     sqlew_bridge: SqlewSyncBridge | None = None,
+    auth_token: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     reg = registry or AdapterRegistry()
     nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
     sqlew = sqlew_bridge or SqlewSyncBridge(endpoint=None)
+    expected_token = auth_token or ""
 
     class DeckBridgeHandler(BaseHTTPRequestHandler):
         def _send_json(self, code: int, body: dict[str, Any]) -> None:
@@ -293,6 +457,27 @@ def make_handler(
             self.send_header("Content-Length", str(len(raw)))
             self.end_headers()
             self.wfile.write(raw)
+
+        def _check_request_security(self, *, require_auth: bool, require_json: bool) -> bool:
+            host = _extract_hostname(self.headers.get("Host") or "")
+            if host and host not in _ALLOWED_HOSTS:
+                self._send_json(403, {"ok": False, "message": "forbidden host"})
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                self._send_json(403, {"ok": False, "message": "cross-origin request blocked"})
+                return False
+            if require_auth and expected_token:
+                got = self.headers.get("X-Roundtable-Token") or ""
+                if not hmac.compare_digest(got, expected_token):
+                    self._send_json(401, {"ok": False, "message": "unauthorized"})
+                    return False
+            if require_json:
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json(415, {"ok": False, "message": "application/json required"})
+                    return False
+            return True
 
         def _read_json_body(self) -> dict[str, Any] | None:
             try:
@@ -319,7 +504,11 @@ def make_handler(
         def do_GET(self) -> None:
             parsed = urlsplit(self.path)
             if parsed.path == "/api/health":
-                self._send_json(200, {"ok": True, "rootName": root.name})
+                if not self._check_request_security(require_auth=False, require_json=False):
+                    return
+                self._send_json(200, {"ok": True, "rootName": root.name, "authRequired": bool(expected_token)})
+                return
+            if not self._check_request_security(require_auth=True, require_json=False):
                 return
             if parsed.path == "/api/state":
                 qs = parse_qs(parsed.query)
@@ -332,9 +521,21 @@ def make_handler(
             if parsed.path == "/api/usage":
                 self._send_json(200, {"ok": True, "usages": reg.list_usage()})
                 return
+            if parsed.path == "/api/discover-sessions":
+                qs = parse_qs(parsed.query)
+                repo_filter = (qs.get("repo") or [None])[0]
+                try:
+                    limit = int((qs.get("limit") or ["20"])[0])
+                except ValueError:
+                    limit = 20
+                found = discover_local_sessions(repo_filter=repo_filter, limit=limit)
+                self._send_json(200, {"ok": True, "sessions": found})
+                return
             self._send_json(404, {"ok": False, "message": "not found"})
 
         def do_POST(self) -> None:
+            if not self._check_request_security(require_auth=True, require_json=True):
+                return
             payload = self._read_json_body()
             if payload is None:
                 return
@@ -351,10 +552,36 @@ def make_handler(
                         root,
                         slug=str(payload.get("slug") or ""),
                         title=str(payload.get("title") or ""),
-                        repos=[str(r) for r in raw_repos] if raw_repos is not None else [root.name],
+                        repos=raw_repos if raw_repos is not None else [root.name],
                         providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
                     )
                     self._send_json(200, {"ok": True, "topic": created})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            if self.path == "/api/bind-seat":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    res = bind_seat_session(
+                        root,
+                        slug,
+                        seat_id=(str(payload.get("seatId")) if payload.get("seatId") else None),
+                        provider=(str(payload.get("provider")) if payload.get("provider") else None),
+                        thread_ref=str(payload.get("threadRef") or ""),
+                        window_hint=(str(payload.get("windowHint")) if payload.get("windowHint") else None),
+                        display_title=(str(payload.get("title")) if payload.get("title") else None),
+                    )
+                    self._send_json(200, {"ok": True, "binding": res})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            if self.path == "/api/collect":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    collected = collect_topic_responses(root, slug)
+                    self._send_json(200, {"ok": True, **collected})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -382,7 +609,8 @@ def make_handler(
 
             if self.path == "/api/dispatch":
                 result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
-                self._send_json(200 if result["ok"] else 400, result)
+                status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
+                self._send_json(status_code, result)
                 return
 
             if self.path == "/api/adopt":
@@ -447,8 +675,26 @@ def make_handler(
     return DeckBridgeHandler
 
 
-def create_server(root: Path, host: str = "127.0.0.1", port: int = 8765) -> ThreadingHTTPServer:
-    return ThreadingHTTPServer((host, port), make_handler(root))
+def create_server(
+    root: Path,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    *,
+    auth_token: str | None = None,
+) -> ThreadingHTTPServer:
+    token = secrets.token_urlsafe(24) if auth_token is None else auth_token
+    server = ThreadingHTTPServer((host, port), make_handler(root, auth_token=token))
+    server.auth_token = token  # type: ignore[attr-defined]
+    return server
+
+
+def _write_token_file(root: Path, token: str) -> Path:
+    token_path = root / ".locks" / ".deck_token"
+    token_path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(token_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(token + "\n")
+    return token_path
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -457,8 +703,15 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args(argv)
-    server = create_server(Path(args.root).resolve(), host=args.host, port=args.port)
-    print(f"Roundtable Deck bridge listening on http://{args.host}:{args.port} (root={args.root})")
+    root = Path(args.root).resolve()
+    env_token = os.environ.get("ROUNDTABLE_DECK_TOKEN", "").strip()
+    token = env_token or secrets.token_urlsafe(24)
+    server = create_server(root, host=args.host, port=args.port, auth_token=token)
+    if not env_token:
+        _write_token_file(root, token)
+        print(f"Roundtable Deck bridge listening on http://{args.host}:{args.port} (token saved under .locks/.deck_token)")
+    else:
+        print(f"Roundtable Deck bridge listening on http://{args.host}:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

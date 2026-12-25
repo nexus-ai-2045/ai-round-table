@@ -1,0 +1,404 @@
+"""Claude / Codex / Antigravity のローカル JSONL セッション読取り発見・回答要約収集。
+
+外部 CLI の保存ディレクトリは常に read-only で参照し、個人ホームの絶対パスは
+SSOT や API 応答へ露出させず、UUID と要約・要点だけを取り出す。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from .atomicio import atomic_write
+from .filelock import FileLock
+from .paths import topic_dir, validate_slug
+
+_UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})")
+_MAX_SCAN_BYTES = 2 * 1024 * 1024
+
+
+def _clean_text(raw: str, max_len: int = 220) -> str:
+    text = re.sub(r"```.*?```", " ", raw, flags=re.DOTALL)
+    text = re.sub(r"[#>*`]+", " ", text)
+    text = re.sub(r"\s+", " ", text).strip()
+    if len(text) > max_len:
+        return text[: max_len - 1].rstrip() + "…"
+    return text
+
+
+def _extract_key_points(raw: str, limit: int = 3) -> list[str]:
+    points: list[str] = []
+    seen: set[str] = set()
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if re.match(r"^([-*•]|\d+\.)\s+", stripped):
+            cleaned = _clean_text(re.sub(r"^([-*•]|\d+\.)\s+", "", stripped), max_len=110)
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                points.append(cleaned)
+        if len(points) >= limit:
+            break
+    if not points:
+        summary = _clean_text(raw, max_len=140)
+        if summary:
+            points.append(summary)
+    return points
+
+
+def _read_bounded_lines(path: Path, max_bytes: int = _MAX_SCAN_BYTES) -> list[str]:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        if size > max_bytes:
+            fh.seek(size - max_bytes)
+            chunk = fh.read()
+            lines = chunk.splitlines()[1:]  # 先頭の見切れ行を落とす
+        else:
+            lines = fh.read().splitlines()
+    out: list[str] = []
+    for raw in lines:
+        try:
+            out.append(raw.decode("utf-8", errors="replace"))
+        except Exception:
+            continue
+    return out
+
+
+def _mtime_iso(path: Path) -> str:
+    return datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc).isoformat()
+
+
+def _extract_text_from_content(content: Any) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts: list[str] = []
+        for item in content:
+            if isinstance(item, dict) and item.get("type") in ("text", "output_text", "input_text"):
+                txt = item.get("text")
+                if isinstance(txt, str) and txt.strip():
+                    parts.append(txt)
+        return "\n".join(parts)
+    return ""
+
+
+def _parse_claude_jsonl(path: Path) -> dict[str, Any] | None:
+    m = _UUID_RE.search(path.stem)
+    if not m:
+        return None
+    session_id = m.group(1).lower()
+    cwd = ""
+    first_user = ""
+    last_assistant = ""
+    last_ts = ""
+
+    for line in _read_bounded_lines(path):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        if not cwd and isinstance(obj.get("cwd"), str):
+            cwd = obj["cwd"]
+        ts = obj.get("timestamp")
+        if isinstance(ts, str) and ts:
+            last_ts = ts
+        msg_type = obj.get("type")
+        message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
+        if msg_type == "user" and not first_user:
+            txt = _extract_text_from_content(message.get("content"))
+            if txt.strip():
+                first_user = txt
+        elif msg_type == "assistant":
+            txt = _extract_text_from_content(message.get("content"))
+            if txt.strip():
+                last_assistant = txt
+
+    repo_name = Path(cwd).name if cwd else path.parent.name
+    return {
+        "provider": "claude",
+        "threadRef": session_id,
+        "repoName": repo_name,
+        "title": _clean_text(first_user, max_len=70) or f"Claude ({session_id[:8]})",
+        "latestText": last_assistant,
+        "latestSnippet": _clean_text(last_assistant, max_len=160) if last_assistant else "",
+        "updatedAt": last_ts or _mtime_iso(path),
+        "_mtime": path.stat().st_mtime,
+    }
+
+
+def _parse_codex_jsonl(path: Path) -> dict[str, Any] | None:
+    m = _UUID_RE.search(path.stem)
+    session_id = m.group(1).lower() if m else ""
+    cwd = ""
+    first_user = ""
+    last_assistant = ""
+    last_ts = ""
+
+    for line in _read_bounded_lines(path):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = obj.get("timestamp")
+        if isinstance(ts, str) and ts:
+            last_ts = ts
+        ev_type = obj.get("type")
+        payload = obj.get("payload") if isinstance(obj.get("payload"), dict) else {}
+        if ev_type == "session_meta":
+            if not session_id and isinstance(payload.get("id"), str):
+                mm = _UUID_RE.search(payload["id"])
+                if mm:
+                    session_id = mm.group(1).lower()
+            if not cwd and isinstance(payload.get("cwd"), str):
+                cwd = payload["cwd"]
+        elif ev_type == "response_item":
+            role = payload.get("role")
+            txt = _extract_text_from_content(payload.get("content"))
+            if role == "user" and not first_user and txt.strip():
+                first_user = txt
+            elif role == "assistant" and txt.strip():
+                last_assistant = txt
+        elif ev_type == "event_msg" and payload.get("type") == "agent_message":
+            msg = payload.get("message")
+            if isinstance(msg, str) and msg.strip():
+                last_assistant = msg
+
+    if not session_id:
+        return None
+    repo_name = Path(cwd).name if cwd else ""
+    return {
+        "provider": "codex",
+        "threadRef": session_id,
+        "repoName": repo_name,
+        "title": _clean_text(first_user, max_len=70) or f"Codex ({session_id[:8]})",
+        "latestText": last_assistant,
+        "latestSnippet": _clean_text(last_assistant, max_len=160) if last_assistant else "",
+        "updatedAt": last_ts or _mtime_iso(path),
+        "_mtime": path.stat().st_mtime,
+    }
+
+
+def _parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
+    # <brain>/<uuid>/.system_generated/logs/transcript.jsonl
+    try:
+        conv_dir = path.parents[2]
+    except IndexError:
+        return None
+    m = _UUID_RE.fullmatch(conv_dir.name)
+    if not m:
+        return None
+    session_id = m.group(1).lower()
+    first_user = ""
+    last_assistant = ""
+    last_ts = ""
+
+    for line in _read_bounded_lines(path):
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        ts = obj.get("timestamp") or obj.get("ts")
+        if isinstance(ts, str) and ts:
+            last_ts = ts
+        role = str(obj.get("role") or obj.get("sender") or obj.get("type") or "").lower()
+        raw_content = obj.get("content") if obj.get("content") is not None else obj.get("text")
+        txt = _extract_text_from_content(raw_content)
+        if not txt.strip():
+            continue
+        if role in ("user", "human") and not first_user:
+            first_user = txt
+        elif role in ("assistant", "model", "ai", "response"):
+            last_assistant = txt
+
+    return {
+        "provider": "antigravity",
+        "threadRef": session_id,
+        "repoName": "",
+        "title": _clean_text(first_user, max_len=70) or f"Antigravity ({session_id[:8]})",
+        "latestText": last_assistant,
+        "latestSnippet": _clean_text(last_assistant, max_len=160) if last_assistant else "",
+        "updatedAt": last_ts or _mtime_iso(path),
+        "_mtime": path.stat().st_mtime,
+    }
+
+
+def _iter_recent_files(root: Path, pattern: str, max_files: int = 80) -> list[Path]:
+    if not root.is_dir():
+        return []
+    files = [p for p in root.glob(pattern) if p.is_file() and not p.is_symlink()]
+    files.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return files[:max_files]
+
+
+def discover_local_sessions(
+    *,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    antigravity_brain_dir: Path | None = None,
+    repo_filter: str | None = None,
+    limit: int = 30,
+) -> list[dict[str, Any]]:
+    """ローカルの Claude / Codex / Antigravity セッションを read-only で発見する。"""
+    home = Path.home()
+    c_dir = claude_projects_dir or (home / ".claude" / "projects")
+    x_dir = codex_sessions_dir or (home / ".codex" / "sessions")
+    a_dir = antigravity_brain_dir or (home / ".gemini" / "antigravity" / "brain")
+
+    candidates: list[dict[str, Any]] = []
+    for path in _iter_recent_files(c_dir, "*/*.jsonl", max_files=40):
+        item = _parse_claude_jsonl(path)
+        if item:
+            candidates.append(item)
+    for path in _iter_recent_files(x_dir, "*/*/*/rollout-*.jsonl", max_files=40):
+        item = _parse_codex_jsonl(path)
+        if item:
+            candidates.append(item)
+    for path in _iter_recent_files(a_dir, "*/.system_generated/logs/transcript.jsonl", max_files=40):
+        item = _parse_antigravity_jsonl(path)
+        if item:
+            candidates.append(item)
+
+    needle = (repo_filter or "").strip().lower()
+    if needle:
+        candidates = [
+            c for c in candidates
+            if not c["repoName"]
+            or needle in c["repoName"].lower()
+            or needle in c["title"].lower()
+        ]
+
+    candidates.sort(key=lambda c: c.get("_mtime", 0.0), reverse=True)
+    out: list[dict[str, Any]] = []
+    for c in candidates[: max(1, min(limit, 100))]:
+        out.append({
+            "provider": c["provider"],
+            "threadRef": c["threadRef"],
+            "repoName": c["repoName"],
+            "title": c["title"],
+            "latestSnippet": c["latestSnippet"],
+            "updatedAt": c["updatedAt"],
+        })
+    return out
+
+
+def extract_latest_assistant_response(
+    provider: str,
+    thread_ref: str,
+    *,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    antigravity_brain_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """指定 provider + UUID の最新アシスタント回答要点とハッシュを read-only 抽出する。"""
+    m = _UUID_RE.fullmatch(thread_ref.strip())
+    if not m:
+        return None
+    target_id = m.group(1).lower()
+    home = Path.home()
+    prov = provider.strip().lower()
+    parsed: dict[str, Any] | None = None
+
+    if prov == "claude":
+        c_dir = claude_projects_dir or (home / ".claude" / "projects")
+        if c_dir.is_dir():
+            matches = list(c_dir.glob(f"*/{target_id}.jsonl"))
+            if matches:
+                parsed = _parse_claude_jsonl(matches[0])
+    elif prov == "codex":
+        x_dir = codex_sessions_dir or (home / ".codex" / "sessions")
+        if x_dir.is_dir():
+            matches = list(x_dir.glob(f"*/*/*/rollout-*{target_id}*.jsonl"))
+            if matches:
+                parsed = _parse_codex_jsonl(matches[0])
+    elif prov == "antigravity":
+        a_dir = antigravity_brain_dir or (home / ".gemini" / "antigravity" / "brain")
+        candidate = a_dir / target_id / ".system_generated" / "logs" / "transcript.jsonl"
+        if candidate.is_file():
+            parsed = _parse_antigravity_jsonl(candidate)
+
+    if not parsed or not parsed.get("latestText"):
+        return None
+
+    raw_text = str(parsed["latestText"])
+    return {
+        "provider": prov,
+        "threadRef": target_id,
+        "title": parsed["title"],
+        "summary": _clean_text(raw_text, max_len=220),
+        "keyPoints": _extract_key_points(raw_text, limit=3),
+        "updatedAt": parsed["updatedAt"],
+        "responseSha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
+    }
+
+
+def _compute_comparison_notes(collected: list[dict[str, Any]]) -> list[str]:
+    if len(collected) < 2:
+        return []
+    notes: list[str] = []
+    for item in collected[:4]:
+        lead = (item.get("keyPoints") or [item.get("summary") or ""])[0]
+        if lead:
+            notes.append(f"[{item['provider']}] {lead}")
+    return notes
+
+
+def collect_topic_responses(
+    root: Path,
+    slug: str,
+    *,
+    claude_projects_dir: Path | None = None,
+    codex_sessions_dir: Path | None = None,
+    antigravity_brain_dir: Path | None = None,
+) -> dict[str, Any]:
+    """議題 seats.json に紐付いた各ローカルセッションの最新回答要点を収集・保存する。"""
+    clean_slug = validate_slug(slug)
+    tdir = topic_dir(root, clean_slug)
+    seats_path = tdir / "seats.json"
+    if not seats_path.exists():
+        return {"topicSlug": clean_slug, "collected": [], "differences": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
+
+    seats = json.loads(seats_path.read_text(encoding="utf-8"))
+    if not isinstance(seats, dict):
+        return {"topicSlug": clean_slug, "collected": [], "differences": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
+
+    collected: list[dict[str, Any]] = []
+    for seat_id, seat in sorted(seats.items()):
+        if not isinstance(seat, dict):
+            continue
+        thread_ref = seat.get("thread_ref") or seat.get("conversation_id")
+        if not isinstance(thread_ref, str) or not thread_ref.strip():
+            continue
+        provider = str(seat.get("participant") or seat.get("provider") or "").strip().lower()
+        res = extract_latest_assistant_response(
+            provider,
+            thread_ref,
+            claude_projects_dir=claude_projects_dir,
+            codex_sessions_dir=codex_sessions_dir,
+            antigravity_brain_dir=antigravity_brain_dir,
+        )
+        if res is not None:
+            collected.append({"seatId": seat_id, **res})
+
+    differences = _compute_comparison_notes(collected)
+    payload = {
+        "topicSlug": clean_slug,
+        "collectedAt": datetime.now(timezone.utc).isoformat(),
+        "collected": collected,
+        "differences": differences,
+    }
+    out_path = tdir / "scratch" / "collected_opinions.json"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    lock_path = root / ".locks" / clean_slug / "collected_opinions.lock"
+    with FileLock(lock_path):
+        atomic_write(out_path, json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+    return payload

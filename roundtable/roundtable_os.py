@@ -11,9 +11,42 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from . import ledger
 from .atomicio import atomic_write
 from .filelock import FileLock
 from .paths import topic_dir, validate_slug
+
+
+def _is_managed_git_root(root: Path) -> bool:
+    return ledger.work_tree_root(root) == root.resolve()
+
+
+def _normalize_repo_specs(root: Path, repos: list[Any] | None) -> tuple[list[str], list[dict[str, Any]]]:
+    """str または {name, path} の配列を正規化する（後方互換）。"""
+    raw_items = repos if repos is not None else [root.name]
+    names: list[str] = []
+    specs: list[dict[str, Any]] = []
+    for item in raw_items:
+        if isinstance(item, dict):
+            name = str(item.get("name") or "").strip()
+            raw_path = item.get("path")
+            path_str = str(raw_path).strip() if isinstance(raw_path, str) and raw_path.strip() else None
+            if not name and path_str:
+                name = Path(path_str).name
+            if not name:
+                continue
+            names.append(name)
+            specs.append({"name": name, "path": path_str})
+        else:
+            name = str(item or "").strip()
+            if not name:
+                continue
+            names.append(name)
+            specs.append({"name": name, "path": None})
+    if not names:
+        names = [root.name]
+        specs = [{"name": root.name, "path": None}]
+    return names, specs
 
 
 def _now_iso() -> str:
@@ -75,7 +108,13 @@ def _topic_lock_path(root: Path, slug: str, name: str) -> Path:
     return root / ".locks" / clean / f"{name}.lock"
 
 
-def _update_journal(root: Path, slug: str, mutator) -> dict[str, Any]:
+def _update_journal(
+    root: Path,
+    slug: str,
+    mutator,
+    *,
+    commit_message: str = "roundtable-os: update journal",
+) -> dict[str, Any]:
     clean = validate_slug(slug)
     tdir = topic_dir(root, clean)
     tdir.mkdir(parents=True, exist_ok=True)
@@ -83,14 +122,25 @@ def _update_journal(root: Path, slug: str, mutator) -> dict[str, Any]:
     lock_path = _topic_lock_path(root, clean, "journal.json")
 
     with FileLock(lock_path):
+        managed = _is_managed_git_root(root)
+        if managed and journal_path.exists():
+            ledger.require_clean(root, [journal_path])
         if journal_path.exists():
             journal = json.loads(journal_path.read_text(encoding="utf-8"))
         else:
             journal = {"round": 1, "invocations": {}, "human_actions": []}
         if not isinstance(journal.get("human_actions"), list):
             journal["human_actions"] = []
-        result = mutator(tdir, journal)
+        raw_out = mutator(tdir, journal)
+        extra_paths: list[Path] = []
+        if isinstance(raw_out, tuple) and len(raw_out) == 2 and isinstance(raw_out[1], list):
+            result, extra_paths = raw_out
+        else:
+            result = raw_out
         atomic_write(journal_path, json.dumps(journal, ensure_ascii=False, indent=2) + "\n")
+        if managed:
+            commit_targets = [journal_path, *[p for p in extra_paths if p.exists()]]
+            ledger.commit(root, commit_targets, commit_message)
         return result
 
 
@@ -156,9 +206,9 @@ def adopt_spec(
             "at": at,
         }
         journal["human_actions"].append(record)
-        return record
+        return record, [spec_path]
 
-    return _update_journal(root, slug, _mutate)
+    return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: adopt spec ({slug})")
 
 
 def record_evaluation(
@@ -188,7 +238,7 @@ def record_evaluation(
         journal["human_actions"].append(record)
         return record
 
-    return _update_journal(root, slug, _mutate)
+    return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: evaluate ({slug})")
 
 
 def record_learning(
@@ -221,6 +271,7 @@ def record_learning(
         }
         journal["human_actions"].append(record)
 
+        extra: list[Path] = []
         if status == "understood":
             notes_path = tdir / "learning_notes.md"
             existing = notes_path.read_text(encoding="utf-8") if notes_path.exists() else f"# Learning Notes ({slug})\n\n"
@@ -228,10 +279,11 @@ def record_learning(
             if marker not in existing:
                 addition = f"## {title.strip()} {marker}\n- 記録日時: {at}\n- メモ: {memo.strip() or '(なし)'}\n\n"
                 atomic_write(notes_path, existing + addition)
+                extra.append(notes_path)
 
-        return record
+        return record, extra
 
-    return _update_journal(root, slug, _mutate)
+    return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: learning ({slug})")
 
 
 def prepare_worktree_handoff(
@@ -343,23 +395,29 @@ def create_topic_workspace(
     *,
     slug: str,
     title: str,
-    repos: list[str] | None = None,
+    repos: list[Any] | None = None,
     providers: list[str] | None = None,
 ) -> dict[str, Any]:
-    """外部 Git ROOT に新規議題ディレクトリと初期 SSOT ファイルを原子的作成する。"""
+    """外部 Git ROOT に新規議題ディレクトリと初期 SSOT ファイルを原子的作成・commit する。"""
     clean_slug = validate_slug(slug.strip())
     clean_title = title.strip() or clean_slug
+    root = Path(root).resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    ledger.ensure_git_root(root)
+
     tdir = topic_dir(root, clean_slug)
     if (tdir / "journal.json").exists():
         raise ValueError(f"topic already exists: {clean_slug}")
 
     (tdir / "scratch").mkdir(parents=True, exist_ok=True)
     (tdir / "snapshot").mkdir(parents=True, exist_ok=True)
-    seat_providers = providers or ["antigravity", "claude", "codex", "grok"]
-    repo_list = [r.strip() for r in (repos or [root.name]) if r.strip()]
+    seat_providers = [p.strip() for p in (providers or ["antigravity", "claude", "codex", "grok"]) if str(p).strip()]
+    if not seat_providers:
+        raise ValueError("providers must not be empty")
+    repo_list, repo_specs = _normalize_repo_specs(root, repos)
 
     seats_data = {
-        p: {
+        f"rt/{clean_slug}/{p}": {
             "participant": p,
             "title": f"{p} 席 ({clean_title})",
             "transport": "manual-tier3",
@@ -371,6 +429,7 @@ def create_topic_workspace(
         "round": 1,
         "title": clean_title,
         "repos": repo_list,
+        "repo_specs": repo_specs,
         "invocations": {},
         "human_actions": [],
     }
@@ -380,10 +439,83 @@ def create_topic_workspace(
         f"- Repos: {', '.join(repo_list)}\n"
         f"- Created At: `{_now_iso()}`\n"
     )
-    atomic_write(tdir / "seats.json", json.dumps(seats_data, ensure_ascii=False, indent=2) + "\n")
-    atomic_write(tdir / "journal.json", json.dumps(journal_data, ensure_ascii=False, indent=2) + "\n")
-    atomic_write(tdir / "minutes.md", minutes_md)
-    return {"slug": clean_slug, "title": clean_title, "repos": repo_list, "providers": seat_providers}
+    seats_path = tdir / "seats.json"
+    journal_path = tdir / "journal.json"
+    minutes_path = tdir / "minutes.md"
+    atomic_write(seats_path, json.dumps(seats_data, ensure_ascii=False, indent=2) + "\n")
+    atomic_write(journal_path, json.dumps(journal_data, ensure_ascii=False, indent=2) + "\n")
+    atomic_write(minutes_path, minutes_md)
+    ledger.commit(root, [seats_path, journal_path, minutes_path], f"roundtable-os: create topic {clean_slug}")
+    return {
+        "slug": clean_slug,
+        "title": clean_title,
+        "repos": repo_list,
+        "repo_specs": repo_specs,
+        "providers": seat_providers,
+    }
+
+
+def bind_seat_session(
+    root: Path,
+    slug: str,
+    *,
+    seat_id: str | None = None,
+    provider: str | None = None,
+    thread_ref: str,
+    window_hint: str | None = None,
+    display_title: str | None = None,
+) -> dict[str, Any]:
+    """seats.json に既存ローカルセッションID (thread_ref) を安全に紐付け・commit する。"""
+    clean_slug = validate_slug(slug)
+    clean_ref = thread_ref.strip()
+    if not clean_ref:
+        raise ValueError("thread_ref is required")
+    tdir = topic_dir(root, clean_slug)
+    seats_path = tdir / "seats.json"
+    lock_path = _topic_lock_path(root, clean_slug, "seats.json")
+
+    with FileLock(lock_path):
+        managed = _is_managed_git_root(root)
+        if managed and seats_path.exists():
+            ledger.require_clean(root, [seats_path])
+        seats: dict[str, Any] = {}
+        if seats_path.exists():
+            loaded = json.loads(seats_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded, dict):
+                raise ValueError("seats.json must be a JSON object")
+            seats = loaded
+
+        target_key: str | None = None
+        if seat_id and seat_id in seats and isinstance(seats[seat_id], dict):
+            target_key = seat_id
+        elif provider:
+            norm_prov = provider.strip().lower()
+            for k, v in seats.items():
+                if isinstance(v, dict) and str(v.get("participant") or "").strip().lower() == norm_prov:
+                    target_key = k
+                    break
+            if target_key is None:
+                target_key = f"rt/{clean_slug}/{norm_prov}"
+                seats[target_key] = {
+                    "participant": norm_prov,
+                    "title": display_title or f"{norm_prov} 席",
+                    "transport": "manual-tier3",
+                }
+        if target_key is None:
+            raise ValueError("matching seat not found; specify valid seat_id or provider")
+
+        entry = dict(seats[target_key])
+        entry["thread_ref"] = clean_ref
+        if window_hint and window_hint.strip():
+            entry["window_hint"] = window_hint.strip()
+        if display_title and display_title.strip():
+            entry["display_title"] = display_title.strip()
+        seats[target_key] = entry
+        tdir.mkdir(parents=True, exist_ok=True)
+        atomic_write(seats_path, json.dumps(seats, ensure_ascii=False, indent=2) + "\n")
+        if managed:
+            ledger.commit(root, [seats_path], f"roundtable-os: bind seat {target_key}")
+        return {"seat_id": target_key, "seat": entry}
 
 
 def build_relay_packets(
@@ -401,10 +533,13 @@ def build_relay_packets(
         raise ValueError("target_providers must not be empty")
 
     quotes = quoted_opinions or []
+    for idx, q in enumerate(quotes):
+        if not isinstance(q, dict):
+            raise ValueError(f"quoted_opinions[{idx}] must be an object")
     quote_block = "\n".join(
-        f"> [{q.get('provider', 'seat')}] {q.get('summary', '').strip()}"
+        f"> [{q.get('provider', 'seat')}] {str(q.get('summary') or '').strip()}"
         for q in quotes
-        if q.get("summary", "").strip()
+        if str(q.get("summary") or "").strip()
     )
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
@@ -439,4 +574,4 @@ def build_relay_packets(
         atomic_write(relay_path, json.dumps({"round": next_round, "packets": packets}, ensure_ascii=False, indent=2) + "\n")
         return {"round": next_round, "action": record, "packets": packets}
 
-    return _update_journal(root, slug, _mutate)
+    return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: relay round ({slug})")
