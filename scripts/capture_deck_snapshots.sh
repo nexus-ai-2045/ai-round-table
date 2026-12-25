@@ -10,7 +10,7 @@ cd "$SCRIPT_DIR/desktop/RoundtableDeck"
 swift build
 
 BIN=".build/debug/RoundtableDeck"
-for fixture in default parallel_running decision_gate usage_expanded; do
+for fixture in default delivery_gate adopt_ready usage_expanded compact; do
   "$BIN" --fixture "$fixture" --snapshot "${OUT_DIR}/deck_${fixture}.png"
 done
 

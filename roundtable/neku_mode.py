@@ -5,9 +5,11 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -193,31 +195,189 @@ def build_role_packets(
     }
 
 
-def check_ael_spec(repo_path: Path) -> dict[str, Any]:
-    """対象リポジトリに .ael/ があり ael CLI が利用可能なら `ael check` を実行する。"""
+def _read_git_meta(repo_path: Path) -> tuple[str | None, bool | None]:
+    if not (repo_path / ".git").exists():
+        return None, None
+    head_sha: str | None = None
+    dirty: bool | None = None
+    try:
+        r_head = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r_head.returncode == 0:
+            head_sha = r_head.stdout.strip() or None
+        r_stat = subprocess.run(
+            ["git", "-C", str(repo_path), "status", "--porcelain"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if r_stat.returncode == 0:
+            dirty = bool(r_stat.stdout.strip())
+    except (OSError, subprocess.SubprocessError):
+        return head_sha, dirty
+    return head_sha, dirty
+
+
+def _read_ael_version(binary: str) -> str | None:
+    try:
+        proc = subprocess.run([binary, "--version"], capture_output=True, text=True, timeout=5)
+        if proc.returncode == 0:
+            return (proc.stdout or proc.stderr or "").strip().splitlines()[0][:80] or None
+    except (OSError, subprocess.SubprocessError, IndexError):
+        pass
+    return None
+
+
+def _count_ael_diagnostics(stdout: str) -> int | None:
+    raw = (stdout or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = json.loads(raw)
+    except ValueError:
+        return None
+    if isinstance(parsed, dict):
+        diags = parsed.get("diagnostics")
+        if isinstance(diags, list):
+            return len(diags)
+        count = parsed.get("diagnostic_count")
+        if isinstance(count, int):
+            return count
+    elif isinstance(parsed, list):
+        return len(parsed)
+    return None
+
+
+def check_ael_spec(repo_path: Path, *, repo_name: str | None = None) -> dict[str, Any]:
+    """対象リポジトリに .ael/ があり ael CLI が利用可能なら `ael check --json --no-daemon` を実行する。"""
+    name = repo_name or repo_path.name
+    head_sha, dirty = _read_git_meta(repo_path)
     ael_dir = repo_path / ".ael"
     if not ael_dir.exists():
-        return {"status": "not_configured", "detail": ".ael/ 未構成"}
+        return {
+            "repo": name,
+            "head_sha": head_sha,
+            "dirty": dirty,
+            "ael_version": None,
+            "exit_code": None,
+            "diagnostic_count": None,
+            "status": "not_configured",
+            "detail": ".ael/ 未構成",
+        }
 
-    binary = shutil.which("ael")
-    if not binary:
-        return {"status": "unavailable", "detail": "ael CLI 未インストール"}
+    binary = shutil.which("ael") or str(Path.home() / ".local" / "bin" / "ael")
+    if not Path(binary).exists() and shutil.which("ael") is None:
+        return {
+            "repo": name,
+            "head_sha": head_sha,
+            "dirty": dirty,
+            "ael_version": None,
+            "exit_code": None,
+            "diagnostic_count": None,
+            "status": "unavailable",
+            "detail": "ael CLI 未インストール",
+        }
 
+    ael_version = _read_ael_version(binary)
     try:
         proc = subprocess.run(
-            [binary, "check"],
+            [binary, "check", "--json", "--no-daemon", "--root", str(repo_path)],
             cwd=str(repo_path),
             capture_output=True,
             text=True,
             timeout=30,
         )
     except (OSError, subprocess.SubprocessError) as exc:
-        return {"status": "error", "detail": str(exc)}
+        return {
+            "repo": name,
+            "head_sha": head_sha,
+            "dirty": dirty,
+            "ael_version": ael_version,
+            "exit_code": None,
+            "diagnostic_count": None,
+            "status": "error",
+            "detail": str(exc),
+        }
 
+    diag_count = _count_ael_diagnostics(proc.stdout)
     if proc.returncode == 0:
-        return {"status": "passed", "detail": (proc.stdout or "ok").strip()[:400]}
+        status = "passed"
+        detail = (proc.stdout or "ok").strip()[:400]
+    elif proc.returncode == 3:
+        status = "readonly_changed"
+        detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:600]
+    else:
+        status = "failed"
+        detail = ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:600]
+
     return {
-        "status": "failed",
+        "repo": name,
+        "head_sha": head_sha,
+        "dirty": dirty,
+        "ael_version": ael_version,
         "exit_code": proc.returncode,
-        "detail": ((proc.stderr or "") + "\n" + (proc.stdout or "")).strip()[:600],
+        "diagnostic_count": diag_count,
+        "status": status,
+        "detail": detail,
+    }
+
+
+def check_multi_repo_ael(
+    repo_specs: list[dict[str, Any]],
+    *,
+    max_workers: int = 4,
+    checker=None,
+) -> dict[str, Any]:
+    """複数リポの .ael/ 検査を並列実行し、未構成・失敗・dirty を厳格に集約する。"""
+    if not repo_specs:
+        return {"status": "not_configured", "detail": "対象リポ未指定", "repos": []}
+
+    run_check = checker or check_ael_spec
+
+    def _run_one(spec: dict[str, Any]) -> dict[str, Any]:
+        name = str(spec.get("name") or "unknown").strip() or "unknown"
+        raw_path = spec.get("path")
+        if not isinstance(raw_path, str) or not raw_path.strip():
+            return {
+                "repo": name,
+                "head_sha": None,
+                "dirty": None,
+                "ael_version": None,
+                "exit_code": None,
+                "diagnostic_count": None,
+                "status": "path_unavailable",
+                "detail": "ローカルパス未設定",
+            }
+        path = Path(raw_path)
+        if not path.is_dir():
+            return {
+                "repo": name,
+                "head_sha": None,
+                "dirty": None,
+                "ael_version": None,
+                "exit_code": None,
+                "diagnostic_count": None,
+                "status": "path_unavailable",
+                "detail": "ローカルパス未検出",
+            }
+        return run_check(path, repo_name=name)
+
+    with ThreadPoolExecutor(max_workers=max(1, min(max_workers, len(repo_specs)))) as pool:
+        results = list(pool.map(_run_one, repo_specs))
+
+    statuses = [str(r.get("status") or "error") for r in results]
+    if any(st in ("failed", "error", "readonly_changed") for st in statuses):
+        overall = "failed"
+    elif any(st != "passed" for st in statuses):
+        overall = "incomplete"
+    elif any(bool(r.get("dirty")) for r in results):
+        overall = "passed_dirty"
+    else:
+        overall = "passed"
+
+    passed_n = sum(1 for st in statuses if st == "passed")
+    return {
+        "status": overall,
+        "detail": f"{passed_n}/{len(results)} passed",
+        "repos": results,
     }

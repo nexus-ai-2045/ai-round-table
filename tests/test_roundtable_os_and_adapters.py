@@ -21,14 +21,19 @@ from roundtable.roundtable_os import (
     summarize_topic_os_state,
     validate_opinion_v2,
 )
+from roundtable.journal import Journal
+from roundtable.paths import ensure_topic
 from roundtable.seat_adapters import (
     AdapterHealth,
     AdapterRegistry,
+    ChatGPTShortcutsAdapter,
     CodexSeatAdapter,
     DeliveryUnknownError,
     PreflightUnavailableError,
     UsageHint,
     parse_agy_usage_tsv,
+    parse_claude_rate_limits,
+    parse_codex_rate_limits_response,
 )
 
 
@@ -173,9 +178,10 @@ def test_codex_sqlite_usage_probe_reads_readonly(tmp_path: Path) -> None:
     conn.close()
 
     adapter = CodexSeatAdapter(logs_db_path=db)
-    usage = adapter.usage_status()
+    usage = adapter.context_status()
     assert usage.used_percent == 38
     assert usage.source == "codex-sqlite"
+    assert usage.metric_kind == "context"
     assert "125k" in usage.remaining_label
 
 
@@ -226,3 +232,132 @@ def test_parse_agy_usage_tsv_extracts_5h_remaining_and_reset() -> None:
     assert "33%" in usage.remaining_label
     assert "2h 10m" in usage.reset_at_label
     assert usage.source == "agy-cli"
+    assert usage.metric_kind == "quota"
+    assert usage.observed_at is not None
+
+
+def test_optional_usage_and_official_rate_limits_parsers() -> None:
+    reg = AdapterRegistry(adapters={
+        "antigravity": _FailingPreflightAdapter(),
+        "claude": _FailingPreflightAdapter(),
+        "codex": _FailingPreflightAdapter(),
+        "cursor": _FailingPreflightAdapter(),
+        "grok": _FailingPreflightAdapter(),
+    })
+    rows = reg.list_usage()
+    assert all(r["usedPercent"] is None for r in rows)
+    assert all(r["metricKind"] == "unknown" for r in rows)
+
+    now = datetime(2026, 12, 26, 1, 0, 0, tzinfo=timezone.utc)
+    codex_q = parse_codex_rate_limits_response(
+        {
+            "rateLimits": {
+                "primary": {"usedPercent": 24, "resetsAt": int(now.timestamp()) + 7200},
+                "secondary": {"usedPercent": 68, "resetsAt": int(now.timestamp()) + 172800},
+            }
+        },
+        now=now,
+    )
+    assert codex_q is not None
+    assert codex_q.used_percent == 68
+    assert codex_q.metric_kind == "quota"
+    assert codex_q.source == "codex-app-server"
+    assert "32%" in codex_q.remaining_label
+    assert parse_codex_rate_limits_response({}, now=now) is None
+
+    claude_q = parse_claude_rate_limits(
+        {"rate_limits": {"five_hour": {"used_percentage": 42, "resets_at": int(now.timestamp()) + 3600}}},
+        now=now,
+    )
+    assert claude_q is not None
+    assert claude_q.used_percent == 42
+    assert claude_q.metric_kind == "quota"
+    assert claude_q.source == "claude-statusline"
+    assert parse_claude_rate_limits({}, now=now) is None
+
+
+def test_codex_rpc_probe_reaps_process_on_timeout(monkeypatch) -> None:
+    import subprocess
+    from roundtable import seat_adapters
+
+    events: list[str] = []
+
+    class _FakeProc:
+        def communicate(self, _data: str, timeout: float = 0):
+            raise subprocess.TimeoutExpired(cmd=["codex"], timeout=timeout)
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout: float = 0):
+            events.append("wait")
+            return 0
+
+    monkeypatch.setattr(seat_adapters.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    adapter = CodexSeatAdapter()
+    assert adapter._probe_rate_limits_rpc("/fake/codex") is None
+    assert events == ["kill", "wait"]
+
+
+def test_ledger_interop_no_dirty_error_and_canonical_seats(tmp_path: Path) -> None:
+    import json
+    from roundtable.roundtable_os import bind_seat_session
+
+    created = create_topic_workspace(
+        tmp_path,
+        slug="ledger-interop",
+        title="台帳互換テスト",
+        repos=[{"name": "ai-round-table", "path": None}, "nexus_ai"],
+        providers=["claude", "codex"],
+    )
+    assert created["repos"] == ["ai-round-table", "nexus_ai"]
+    seats = json.loads((tmp_path / "minutes" / "ledger-interop" / "seats.json").read_text(encoding="utf-8"))
+    assert "rt/ledger-interop/codex" in seats
+    assert "rt/ledger-interop/claude" in seats
+
+    adopt_spec(tmp_path, "ledger-interop", text="仕様v1", reason="テスト理由")
+    record_learning(tmp_path, "ledger-interop", card_id="lc-1", title="カード", status="understood")
+    prepare_worktree_handoff(
+        tmp_path,
+        "ledger-interop",
+        target_repo="ai-round-table",
+        worktree_branch="feat/test",
+        provider="codex",
+        allowed_scope="roundtable/**",
+        acceptance_criteria=["pytest"],
+    )
+    build_relay_packets(
+        tmp_path,
+        "ledger-interop",
+        focus_prompt="差分統合",
+        target_providers=["claude", "codex"],
+        quoted_opinions=[{"provider": "claude", "summary": "案A"}],
+    )
+    bind_seat_session(
+        tmp_path,
+        "ledger-interop",
+        provider="codex",
+        thread_ref="11111111-2222-3333-4444-555555555555",
+        window_hint="ai-round-table",
+    )
+
+    tp = ensure_topic(tmp_path, "ledger-interop")
+    # 既存 Journal.load が LedgerDirtyError を出さずに読み込めること
+    j = Journal.load(tp)
+    assert j.data["round"] == 2
+    assert any(a["action"] == "workspace.adopt" for a in j.data["human_actions"])
+
+
+def test_chatgpt_shortcuts_never_fakes_delivered(monkeypatch) -> None:
+    adapter = ChatGPTShortcutsAdapter()
+    monkeypatch.setattr(
+        adapter,
+        "health",
+        lambda: AdapterHealth("chatgpt", 2, True, "macos-shortcuts", "mocked"),
+    )
+    receipt = adapter.dispatch(invocation_id="inv-1", topic_slug="t1", instruction="hi", dry_run=False)
+    assert receipt.status == "queued_manual"
+    assert receipt.status != "delivered"

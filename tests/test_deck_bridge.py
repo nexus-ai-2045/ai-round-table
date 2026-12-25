@@ -9,7 +9,14 @@ from pathlib import Path
 from roundtable.deck_bridge import build_deck_state, create_server
 
 
-def _seed_topic(root: Path, slug: str) -> None:
+def _auth_headers(token: str, *, json_body: bool = False) -> dict[str, str]:
+    headers = {"X-Roundtable-Token": token}
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    return headers
+
+
+def _seed_topic(root: Path, slug: str, *, states: dict[str, str] | None = None) -> None:
     tdir = root / "minutes" / slug
     tdir.mkdir(parents=True, exist_ok=True)
     (tdir / "minutes.md").write_text("# 議題\nテスト\n", encoding="utf-8")
@@ -20,12 +27,14 @@ def _seed_topic(root: Path, slug: str) -> None:
         }),
         encoding="utf-8",
     )
+    st = states or {"codex": "delivered", "claude": "merged"}
     (tdir / "journal.json").write_text(
         json.dumps({
             "round": 1,
+            "repos": ["ai-round-table", "nexus_ai"],
             "invocations": {
-                "inv-1": {"participant": "codex", "round": 1, "state": "delivered"},
-                "inv-2": {"participant": "claude", "round": 1, "state": "merged"},
+                "inv-1": {"participant": "codex", "round": 1, "state": st["codex"]},
+                "inv-2": {"participant": "claude", "round": 1, "state": st["claude"]},
             },
         }),
         encoding="utf-8",
@@ -39,20 +48,48 @@ def test_build_deck_state_projects_existing_topic(tmp_path: Path) -> None:
     assert len(state["sessions"]) == 1
     session = state["sessions"][0]
     assert session["slug"] == "deck-test"
+    assert session["repos"] == ["ai-round-table", "nexus_ai"]
     assert session["phaseLabel"] == "1席 稼働中"
+    assert session["deliveryGateReason"] is None
+    assert session["adoptGateReady"] is True
     by_provider = {t["provider"]: t for t in session["threads"]}
     assert by_provider["codex"]["status"] == "running"
     assert by_provider["claude"]["status"] == "done"
 
 
+def test_build_deck_state_separates_delivery_and_adopt_gates(tmp_path: Path) -> None:
+    _seed_topic(tmp_path, "gate-unknown", states={"codex": "delivery-unknown", "claude": "prepared"})
+    s1 = build_deck_state(tmp_path)["sessions"][0]
+    assert s1["deliveryGateReason"] is not None
+    assert s1["adoptGateReady"] is False
+
+    root2 = tmp_path / "r2"
+    _seed_topic(root2, "gate-validated", states={"codex": "validated", "claude": "validated"})
+    s2 = build_deck_state(root2)["sessions"][0]
+    assert s2["deliveryGateReason"] is None
+    assert s2["adoptGateReady"] is True
+
+
 def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
     _seed_topic(tmp_path, "deck-http")
-    server = create_server(tmp_path, host="127.0.0.1", port=0)
+    token = "test-secret-token-123"
+    server = create_server(tmp_path, host="127.0.0.1", port=0, auth_token=token)
     port = server.server_address[1]
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=2) as resp:
+        # 認証なし /api/state は 401
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{port}/api/state", timeout=2)
+            assert False, "expected 401 without token"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+
+        req_state = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(req_state, timeout=2) as resp:
             assert resp.status == 200
             data = json.loads(resp.read().decode("utf-8"))
             assert data["sessions"][0]["slug"] == "deck-http"
@@ -63,9 +100,9 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
                 "topicSlug": "deck-http",
                 "mode": "設計",
                 "prompt": "マグネットUIの設計案を各自出して",
-                "providers": ["antigravity", "claude", "codex"],
+                "providers": ["antigravity", "claude", "codex", "chrome"],
             }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_auth_headers(token, json_body=True),
             method="POST",
         )
         with urllib.request.urlopen(req, timeout=2) as resp:
@@ -78,15 +115,55 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
         assert len(queued) == 1
         assert queued[0]["providers"] == ["antigravity", "claude", "codex"]
 
-        # トピック配下にロックファイルを残さず <root>/.locks/<slug>/ へ分離する契約 (解放時にファイル自体は unlink)
+        # トピック配下にロックファイルを残さず <root>/.locks/<slug>/ へ分離する契約
         assert not (tmp_path / "minutes" / "deck-http" / "scratch" / ".deck_dispatch.lock").exists()
         assert (tmp_path / ".locks" / "deck-http").is_dir()
 
-        # /api/health はローカル絶対パスを返さない
+        # CSRF 対策: Origin 付き / text/plain / 不正 Host / 誤トークンを拒否
+        for label, headers, expected_code in [
+            ("origin", {**_auth_headers(token, json_body=True), "Origin": "https://evil.example"}, 403),
+            ("text_plain", {**_auth_headers(token), "Content-Type": "text/plain"}, 415),
+            ("bad_token", _auth_headers("wrong-token", json_body=True), 401),
+            ("bad_host", {**_auth_headers(token, json_body=True), "Host": "evil.example:8765"}, 403),
+        ]:
+            attack = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/adopt",
+                data=json.dumps({"topicSlug": "deck-http", "text": "x", "reason": "y"}).encode("utf-8"),
+                headers=headers,
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(attack, timeout=2)
+                assert False, f"expected HTTPError {expected_code} for {label}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == expected_code, f"{label}: got {exc.code}"
+
+        # /api/health は無認証かつローカル絶対パスを返さない
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/health", timeout=2) as resp:
             health = json.loads(resp.read().decode("utf-8"))
             assert health["ok"] is True
+            assert health["authRequired"] is True
             assert "root" not in health
+
+        # 破損キューファイルは fail-closed で上書きせず 500 を返す
+        corrupt_payload = "{corrupt-json"
+        queue_file.write_text(corrupt_payload, encoding="utf-8")
+        corrupt_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/dispatch",
+            data=json.dumps({
+                "topicSlug": "deck-http",
+                "prompt": "overwrite check",
+                "providers": ["codex"],
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(corrupt_req, timeout=2)
+            assert False, "expected HTTPError 500 on corrupt queue"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 500
+        assert queue_file.read_text(encoding="utf-8") == corrupt_payload
 
         # 不正 slug (大文字 / アンダースコア) は 400 で拒否
         bad_req = urllib.request.Request(
@@ -96,7 +173,7 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
                 "prompt": "test",
                 "providers": ["codex"],
             }).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
+            headers=_auth_headers(token, json_body=True),
             method="POST",
         )
         try:
@@ -104,6 +181,105 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
             assert False, "expected HTTPError 400 for invalid slug"
         except urllib.error.HTTPError as exc:
             assert exc.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_review_fixes_mixed_ael_window_hint_and_ledger_dirty_409(tmp_path: Path, monkeypatch) -> None:
+    import time
+    from roundtable import deck_bridge
+    from roundtable.roundtable_os import create_topic_workspace
+
+    # 1) 混在 repo_specs ([pathあり, path=None]) が passed ではなく incomplete を返すこと
+    repo_ok = tmp_path / "repo-ok"
+    repo_ok.mkdir()
+    monkeypatch.setattr(
+        deck_bridge,
+        "check_multi_repo_ael",
+        lambda specs: {
+            "status": "incomplete" if any(not s.get("path") for s in specs) else "passed",
+            "detail": "mock",
+            "repos": specs,
+        },
+    )
+    deck_bridge._AEL_CACHE.clear()
+    deck_bridge._AEL_REFRESHING.clear()
+    specs = [{"name": "repo-ok", "path": str(repo_ok)}, {"name": "repo-none", "path": None}]
+    deck_bridge._get_cached_multi_ael_status(tmp_path, specs)
+    deadline = time.monotonic() + 2.0
+    result = {}
+    while time.monotonic() < deadline:
+        result = deck_bridge._get_cached_multi_ael_status(tmp_path, specs)
+        if result.get("status") != "checking":
+            break
+        time.sleep(0.02)
+    assert result["status"] == "incomplete"
+
+    # 単一 root の dirty=True が passed_dirty へ正規化されること
+    assert deck_bridge._normalize_single_ael_result({"status": "passed", "dirty": True})["status"] == "passed_dirty"
+
+    # 2) window_hint が /api/state に投影され、repoName がトピック対象リポになること
+    # 3) 外部編集による LedgerDirtyError が 409 JSON で返ること
+    root = tmp_path / "managed-root"
+    create_topic_workspace(
+        root,
+        slug="review-fix-topic",
+        title="レビュー修正検証",
+        repos=["product-repo"],
+        providers=["codex"],
+    )
+    token = "tok-review-fix"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        bind_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/bind-seat",
+            data=json.dumps({
+                "topicSlug": "review-fix-topic",
+                "provider": "codex",
+                "threadRef": "11111111-2222-3333-4444-555555555555",
+                "windowHint": "custom-hint-xyz",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(bind_req, timeout=2) as resp:
+            assert resp.status == 200
+
+        state_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state?active_slug=review-fix-topic",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(state_req, timeout=2) as resp:
+            state = json.loads(resp.read().decode("utf-8"))
+            seat = state["sessions"][0]["threads"][0]
+            assert seat["windowHint"] == "custom-hint-xyz"
+            assert seat["repoName"] == "product-repo"
+
+        # journal.json を dispatcher 外で書き換えて dirty 状態を作る
+        jp = root / "minutes" / "review-fix-topic" / "journal.json"
+        jp.write_text(jp.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+        adopt_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/adopt",
+            data=json.dumps({
+                "topicSlug": "review-fix-topic",
+                "text": "new spec",
+                "reason": "test dirty",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(adopt_req, timeout=2)
+            assert False, "expected HTTP 409 on LedgerDirtyError"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 409
+            body = json.loads(exc.read().decode("utf-8"))
+            assert body["ok"] is False
     finally:
         server.shutdown()
         server.server_close()

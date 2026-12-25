@@ -5,6 +5,7 @@ from pathlib import Path
 from roundtable.neku_mode import (
     build_role_packets,
     check_ael_spec,
+    check_multi_repo_ael,
     discover_nex_mode_skill,
     resolve_mode,
 )
@@ -71,3 +72,40 @@ def test_discover_nex_mode_skill_and_playbook_mapping(tmp_path: Path) -> None:
     assert plan["playbook"] == "shipping"
     assert "nex_mode_skill" in plan
     assert plan["nex_mode_skill"]["skill_name"] == "nex-mode"
+
+
+def test_check_multi_repo_ael_strict_aggregation(tmp_path: Path) -> None:
+    r1 = tmp_path / "repo-a"
+    r2 = tmp_path / "repo-b"
+    r1.mkdir()
+    r2.mkdir()
+
+    def fake_mixed(path: Path, *, repo_name: str | None = None) -> dict:
+        if path == r1:
+            return {"repo": repo_name, "head_sha": "abc", "dirty": False, "ael_version": "1", "exit_code": 0, "diagnostic_count": 0, "status": "passed", "detail": "ok"}
+        return {"repo": repo_name, "head_sha": "def", "dirty": False, "ael_version": None, "exit_code": None, "diagnostic_count": None, "status": "not_configured", "detail": "none"}
+
+    mixed = check_multi_repo_ael([{"name": "a", "path": str(r1)}, {"name": "b", "path": str(r2)}], checker=fake_mixed)
+    assert mixed["status"] == "incomplete"
+
+    def fake_fail(path: Path, *, repo_name: str | None = None) -> dict:
+        return {"repo": repo_name, "head_sha": "abc", "dirty": False, "ael_version": "1", "exit_code": 1, "diagnostic_count": 2, "status": "failed" if path == r2 else "passed", "detail": "err"}
+
+    failed = check_multi_repo_ael([{"name": "a", "path": str(r1)}, {"name": "b", "path": str(r2)}], checker=fake_fail)
+    assert failed["status"] == "failed"
+
+    def fake_dirty(path: Path, *, repo_name: str | None = None) -> dict:
+        return {"repo": repo_name, "head_sha": "abc", "dirty": (path == r2), "ael_version": "1", "exit_code": 0, "diagnostic_count": 0, "status": "passed", "detail": "ok"}
+
+    dirty = check_multi_repo_ael([{"name": "a", "path": str(r1)}, {"name": "b", "path": str(r2)}], checker=fake_dirty)
+    assert dirty["status"] == "passed_dirty"
+
+    def fake_clean(path: Path, *, repo_name: str | None = None) -> dict:
+        return {"repo": repo_name, "head_sha": "abc", "dirty": False, "ael_version": "1", "exit_code": 0, "diagnostic_count": 0, "status": "passed", "detail": "ok"}
+
+    clean = check_multi_repo_ael([{"name": "a", "path": str(r1)}, {"name": "b", "path": str(r2)}], checker=fake_clean)
+    assert clean["status"] == "passed"
+    assert clean["detail"] == "2/2 passed"
+
+    missing_path = check_multi_repo_ael([{"name": "c", "path": None}], checker=fake_clean)
+    assert missing_path["status"] == "incomplete"

@@ -6,6 +6,7 @@ v2.0 設計書 §5.2 準拠:
 """
 from __future__ import annotations
 
+import json
 import re
 import shutil
 import sqlite3
@@ -44,6 +45,117 @@ class UsageHint:
     remaining_label: str
     reset_at_label: str
     source: str
+    metric_kind: str = "unknown"  # "quota" | "context" | "unknown"
+    observed_at: str | None = None
+
+
+def _short_hhmm(iso_ts: str | None = None) -> str:
+    try:
+        dt = datetime.fromisoformat((iso_ts or "").replace("Z", "+00:00")) if iso_ts else datetime.now(timezone.utc)
+        local_dt = dt.astimezone()
+        return local_dt.strftime("%H:%M")
+    except ValueError:
+        return datetime.now().strftime("%H:%M")
+
+
+def _format_reset_delta(reset_raw: Any, *, now: datetime | None = None) -> str:
+    if reset_raw is None or reset_raw == "":
+        return "--"
+    ref_now = now or datetime.now(timezone.utc)
+    dt: datetime | None = None
+    if isinstance(reset_raw, (int, float)) and not isinstance(reset_raw, bool):
+        try:
+            dt = datetime.fromtimestamp(float(reset_raw), tz=timezone.utc)
+        except (OSError, OverflowError, ValueError):
+            return "--"
+    elif isinstance(reset_raw, str):
+        try:
+            dt = datetime.fromisoformat(reset_raw.replace("Z", "+00:00"))
+        except ValueError:
+            return reset_raw[:10]
+    if dt is None:
+        return "--"
+    diff_sec = int((dt - ref_now).total_seconds())
+    if diff_sec <= 0:
+        return "まもなく"
+    if diff_sec < 3600:
+        return f"あと {max(1, diff_sec // 60)}m"
+    if diff_sec < 86400:
+        return f"あと {diff_sec // 3600}h {(diff_sec % 3600) // 60}m"
+    return f"あと {diff_sec // 86400}d"
+
+
+def parse_codex_rate_limits_response(payload: dict[str, Any], *, now: datetime | None = None) -> UsageHint | None:
+    """Codex 公式 `account/rateLimits/read` の応答から最も逼迫した利用枠を抽出する。"""
+    if not isinstance(payload, dict):
+        return None
+    rate_limits = payload.get("rateLimits") if isinstance(payload.get("rateLimits"), dict) else payload
+    if isinstance(rate_limits.get("result"), dict):
+        inner = rate_limits["result"]
+        rate_limits = inner.get("rateLimits") if isinstance(inner.get("rateLimits"), dict) else inner
+
+    candidates: list[tuple[int, int, str, str]] = []
+    for key, tag, priority in (("primary", "5h", 0), ("secondary", "週", 1)):
+        win = rate_limits.get(key)
+        if not isinstance(win, dict):
+            continue
+        raw_used = win.get("usedPercent")
+        if raw_used is None:
+            raw_used = win.get("utilization")
+        if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
+            used = max(0, min(100, round(float(raw_used))))
+            remaining = max(0, 100 - used)
+            reset_raw = win.get("resetsAt") or win.get("resetAt")
+            reset_label = _format_reset_delta(reset_raw, now=now)
+            candidates.append((used, priority, f"残 {remaining}% ({tag})", reset_label))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (-item[0], item[1]))
+    used_pct, _, rem_label, reset_label = candidates[0]
+    ref_now = now or datetime.now(timezone.utc)
+    return UsageHint(
+        provider="codex",
+        used_percent=used_pct,
+        remaining_label=rem_label,
+        reset_at_label=reset_label,
+        source="codex-app-server",
+        metric_kind="quota",
+        observed_at=_short_hhmm(ref_now.isoformat()),
+    )
+
+
+def parse_claude_rate_limits(data: dict[str, Any], *, now: datetime | None = None) -> UsageHint | None:
+    """Claude 公式 status line の `rate_limits` JSON から最も逼迫した利用枠を抽出する。"""
+    if not isinstance(data, dict):
+        return None
+    rl = data.get("rate_limits") if isinstance(data.get("rate_limits"), dict) else data
+    candidates: list[tuple[int, str, str]] = []
+    for key, tag in (("five_hour", "5h"), ("seven_day", "週"), ("fiveHour", "5h"), ("sevenDay", "週")):
+        win = rl.get(key)
+        if not isinstance(win, dict):
+            continue
+        raw_used = win.get("used_percentage")
+        if raw_used is None:
+            raw_used = win.get("usedPercent")
+        if isinstance(raw_used, (int, float)) and not isinstance(raw_used, bool):
+            used = max(0, min(100, round(float(raw_used))))
+            reset_raw = win.get("resets_at") or win.get("resetsAt")
+            candidates.append((used, f"残 {max(0, 100 - used)}% ({tag})", _format_reset_delta(reset_raw, now=now)))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: -item[0])
+    used_pct, rem_label, reset_label = candidates[0]
+    ref_now = now or datetime.now(timezone.utc)
+    return UsageHint(
+        provider="claude",
+        used_percent=used_pct,
+        remaining_label=rem_label,
+        reset_at_label=reset_label,
+        source="claude-statusline",
+        metric_kind="quota",
+        observed_at=_short_hhmm(ref_now.isoformat()),
+    )
 
 
 @dataclass(frozen=True)
@@ -109,22 +221,8 @@ def parse_agy_usage_tsv(output: str, *, now: datetime | None = None) -> UsageHin
     _, remaining, rem_label, reset_iso = candidates[0]
     used_pct = max(0, min(100, 100 - remaining))
 
-    reset_label = "--"
-    if reset_iso:
-        try:
-            ref_now = now or datetime.now(timezone.utc)
-            dt = datetime.fromisoformat(reset_iso.replace("Z", "+00:00"))
-            diff_sec = int((dt - ref_now).total_seconds())
-            if diff_sec <= 0:
-                reset_label = "まもなく"
-            elif diff_sec < 3600:
-                reset_label = f"あと {max(1, diff_sec // 60)}m"
-            elif diff_sec < 86400:
-                reset_label = f"あと {diff_sec // 3600}h {(diff_sec % 3600) // 60}m"
-            else:
-                reset_label = f"あと {diff_sec // 86400}d"
-        except ValueError:
-            reset_label = reset_iso[:10]
+    ref_now = now or datetime.now(timezone.utc)
+    reset_label = _format_reset_delta(reset_iso, now=ref_now) if reset_iso else "--"
 
     return UsageHint(
         provider="antigravity",
@@ -132,6 +230,8 @@ def parse_agy_usage_tsv(output: str, *, now: datetime | None = None) -> UsageHin
         remaining_label=rem_label,
         reset_at_label=reset_label,
         source="agy-cli",
+        metric_kind="quota",
+        observed_at=_short_hhmm(ref_now.isoformat()),
     )
 
 
@@ -234,7 +334,10 @@ class AntigravitySeatAdapter(_BaseLocalAdapter):
 class ClaudeSeatAdapter(_BaseLocalAdapter):
     provider = "claude"
     tier = 1
-    capabilities = frozenset({"list_seats", "send", "poll", "collect"})
+    capabilities = frozenset({"list_seats", "send", "poll", "collect", "usage"})
+
+    def __init__(self, statusline_path: Path | None = None) -> None:
+        self._statusline_path = statusline_path or (Path.home() / ".claude" / "statusline_usage.json")
 
     def health(self) -> AdapterHealth:
         app_exists = Path("/Applications/Claude.app").exists()
@@ -243,6 +346,16 @@ class ClaudeSeatAdapter(_BaseLocalAdapter):
             detail = "Claude.app / claude-socket 利用可能" if app_exists else "claude CLI 利用可能"
             return AdapterHealth(self.provider, self.tier, True, "claude-socket", detail)
         return AdapterHealth(self.provider, self.tier, False, "claude-socket", "Claude 未検出")
+
+    def usage_status(self) -> UsageHint:
+        if not self._statusline_path.is_file():
+            return super().usage_status()
+        try:
+            data = json.loads(self._statusline_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return super().usage_status()
+        parsed = parse_claude_rate_limits(data)
+        return parsed if parsed is not None else super().usage_status()
 
     def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True) -> DispatchReceipt:
         h = self.health()
@@ -269,8 +382,19 @@ class CodexSeatAdapter(_BaseLocalAdapter):
         r"auto_compact_limit=(?P<limit>\d+)"
     )
 
-    def __init__(self, logs_db_path: Path | None = None) -> None:
+    def __init__(
+        self,
+        logs_db_path: Path | None = None,
+        codex_bin: str | None = None,
+        cache_ttl_seconds: float = 60.0,
+    ) -> None:
         self._logs_db_path = logs_db_path or (Path.home() / ".codex" / "logs_2.sqlite")
+        self._codex_bin = codex_bin
+        self._cache_ttl = cache_ttl_seconds
+        self._lock = threading.Lock()
+        self._cached_quota: UsageHint | None = None
+        self._cached_at: float = 0.0
+        self._refreshing: bool = False
 
     def health(self) -> AdapterHealth:
         cli_exists = shutil.which("codex") is not None
@@ -279,7 +403,67 @@ class CodexSeatAdapter(_BaseLocalAdapter):
             return AdapterHealth(self.provider, self.tier, True, "codex-queue", "codex-queue 利用可能")
         return AdapterHealth(self.provider, self.tier, False, "codex-queue", "Codex / ChatGPT 未検出")
 
+    def _probe_rate_limits_rpc(self, binary: str) -> UsageHint | None:
+        proc: subprocess.Popen[str] | None = None
+        try:
+            proc = subprocess.Popen(
+                [binary, "app-server"],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                text=True,
+                encoding="utf-8",
+            )
+            requests = (
+                json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"clientInfo": {"name": "roundtable-deck", "version": "0.2.0"}}}) + "\n"
+                + json.dumps({"jsonrpc": "2.0", "method": "initialized", "params": {}}) + "\n"
+                + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}) + "\n"
+            )
+            stdout, _ = proc.communicate(requests, timeout=3.0)
+        except (OSError, subprocess.SubprocessError):
+            if proc is not None and proc.poll() is None:
+                proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
+            return None
+        for line in (stdout or "").splitlines():
+            try:
+                msg = json.loads(line)
+            except ValueError:
+                continue
+            if isinstance(msg, dict) and msg.get("id") == 2 and isinstance(msg.get("result"), dict):
+                return parse_codex_rate_limits_response(msg["result"])
+        return None
+
+    def _refresh_quota_async(self, binary: str) -> None:
+        def _worker() -> None:
+            parsed = self._probe_rate_limits_rpc(binary)
+            with self._lock:
+                if parsed is not None:
+                    self._cached_quota = parsed
+                self._cached_at = time.monotonic()
+                self._refreshing = False
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     def usage_status(self) -> UsageHint:
+        """サブスク残量 (quota) を公式 account/rateLimits/read で非同期取得。未取得時は None。"""
+        binary = self._codex_bin or shutil.which("codex")
+        if not binary or not Path(binary).exists():
+            return super().usage_status()
+        now = time.monotonic()
+        with self._lock:
+            cached = self._cached_quota
+            stale = (now - self._cached_at) >= self._cache_ttl or self._cached_at == 0.0
+            if stale and not self._refreshing:
+                self._refreshing = True
+                self._refresh_quota_async(binary)
+        return cached if cached is not None else super().usage_status()
+
+    def context_status(self) -> UsageHint:
+        """SQLite logs_2.sqlite の auto_compact_limit は文脈窓消費 (context) として分離観測する。"""
         if not self._logs_db_path.exists():
             return super().usage_status()
         try:
@@ -316,6 +500,8 @@ class CodexSeatAdapter(_BaseLocalAdapter):
                 remaining_label=f"残 ~{left_k}k tok",
                 reset_at_label="auto-compact",
                 source="codex-sqlite",
+                metric_kind="context",
+                observed_at=_short_hhmm(),
             )
         return super().usage_status()
 
@@ -382,8 +568,8 @@ class ChatGPTShortcutsAdapter(_BaseLocalAdapter):
             provider=self.provider,
             transport="macos-shortcuts",
             tier=self.tier,
-            status="queued_manual" if dry_run else "delivered",
-            detail="ChatGPT Shortcuts 準備済み",
+            status="queued_manual",
+            detail="ChatGPT Shortcuts 準備済み" if dry_run else "ChatGPT Shortcuts 実送信ワーカー未接続のためキュー待機",
         )
 
 
@@ -455,10 +641,12 @@ class AdapterRegistry:
             rows.append({
                 "id": f"u-{key}",
                 "provider": key,
-                "usedPercent": u.used_percent if u.used_percent is not None else 0,
+                "usedPercent": u.used_percent,
                 "remainingLabel": u.remaining_label,
                 "resetAtLabel": u.reset_at_label,
                 "source": u.source,
+                "metricKind": u.metric_kind,
+                "observedAt": u.observed_at,
             })
         return rows
 
