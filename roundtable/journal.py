@@ -105,7 +105,7 @@ def _merge_invocations(disk: dict, local: dict, conflicts: list) -> dict:
         if drec is None:
             out[inv] = lrec  # 相手が知らない invocation — これが消えていた記録
             continue
-        for claim_key in ("codex_send_claim", "grok_send_claim", "antigravity_send_claim", "codex_queue_claim"):
+        for claim_key in ("codex_send_claim", "grok_send_claim", "claude_send_claim", "antigravity_send_claim", "codex_queue_claim"):
             if claim_key in drec:
                 lrec = {**lrec, claim_key: drec[claim_key], "delivery_route": "relay"}
             if "submission_receipt" in drec:

@@ -48,14 +48,14 @@ class _FailingPreflightAdapter:
     def usage_status(self) -> UsageHint:
         return UsageHint(self.provider, None, "未取得", "--", "test")
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True):
+    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True, thread_ref: str | None = None):
         raise PreflightUnavailableError("process not running")
 
 
 class _AmbiguousAdapter(_FailingPreflightAdapter):
     provider = "ambiguous"
 
-    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True):
+    def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True, thread_ref: str | None = None):
         raise DeliveryUnknownError("socket dropped after write")
 
 
@@ -300,6 +300,55 @@ def test_codex_rpc_probe_reaps_process_on_timeout(monkeypatch) -> None:
     adapter = CodexSeatAdapter()
     assert adapter._probe_rate_limits_rpc("/fake/codex") is None
     assert events == ["kill", "wait"]
+
+
+def test_tier1_live_adapters_handle_success_active_writer_and_unknown(monkeypatch) -> None:
+    from roundtable import claude_socket, relay_codex, relay_grok
+    from roundtable.relay import DeliveryUnknownError as RelayUnknown, RelayError
+    from roundtable.seat_adapters import AcpSeatAdapter, ClaudeSeatAdapter
+
+    tid = "11111111-2222-3333-4444-555555555555"
+
+    # Claude socket live path
+    cc = ClaudeSeatAdapter()
+    monkeypatch.setattr(cc, "health", lambda: AdapterHealth("claude", 1, True, "claude-socket", "ok"))
+    monkeypatch.setattr(claude_socket, "resolve_target", lambda sid: {"session_id": sid, "config_dir": "/tmp/cfg"})
+    monkeypatch.setattr(claude_socket, "issue_receipt", lambda *_a, **_k: "/tmp/r.json")
+    monkeypatch.setattr(claude_socket, "send", lambda *_a, **_k: {"state": "frame-written"})
+    rc = cc.dispatch(invocation_id="deck-1234abcd", topic_slug="t1", instruction="hi", dry_run=False, thread_ref=tid)
+    assert rc.status == "delivered"
+
+    # Codex active writer -> PreflightUnavailableError (Tier 3 safe fallback)
+    closed: list[str] = []
+
+    class _ActiveWriterRelay:
+        def send_existing(self, seat, text):
+            raise RelayError("thread/resume: {'code': -32600, 'message': 'already has an active writer'}")
+
+        def close(self):
+            closed.append("codex")
+
+    cx = CodexSeatAdapter()
+    monkeypatch.setattr(cx, "health", lambda: AdapterHealth("codex", 1, True, "codex-queue", "ok"))
+    monkeypatch.setattr(relay_codex, "CodexAppServerRelay", _ActiveWriterRelay)
+    with pytest.raises(PreflightUnavailableError, match="編集中"):
+        cx.dispatch(invocation_id="inv-cx", topic_slug="t1", instruction="hi", dry_run=False, thread_ref=tid)
+    assert closed == ["codex"]
+
+    # Grok unknown delivery -> DeliveryUnknownError (no fallback / no retry)
+    class _UnknownGrokRelay:
+        def send(self, seat, text):
+            raise RelayUnknown("timeout after send")
+
+        def close(self):
+            closed.append("grok")
+
+    gk = AcpSeatAdapter("grok", "grok", "/Applications/Grok Bot.app")
+    monkeypatch.setattr(gk, "health", lambda: AdapterHealth("grok", 1, True, "grok-acp", "ok"))
+    monkeypatch.setattr(relay_grok, "GrokAcpRelay", _UnknownGrokRelay)
+    with pytest.raises(DeliveryUnknownError):
+        gk.dispatch(invocation_id="inv-gk", topic_slug="t1", instruction="hi", dry_run=False, thread_ref=tid)
+    assert closed == ["codex", "grok"]
 
 
 def test_ledger_interop_no_dirty_error_and_canonical_seats(tmp_path: Path) -> None:

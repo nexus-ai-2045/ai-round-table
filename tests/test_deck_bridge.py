@@ -283,3 +283,98 @@ def test_review_fixes_mixed_ael_window_hint_and_ledger_dirty_409(tmp_path: Path,
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wave4_dispatch_delivery_unknown_topic_detail_and_whitespace_repos(tmp_path: Path, monkeypatch) -> None:
+    from roundtable import deck_bridge
+    from roundtable.journal import Journal
+    from roundtable.paths import ensure_topic
+    from roundtable.roundtable_os import adopt_spec, create_topic_workspace, prepare_worktree_handoff, record_learning
+    from roundtable.seat_adapters import AdapterHealth, AdapterRegistry, DeliveryUnknownError, UsageHint
+
+    class _UnknownLiveAdapter:
+        provider = "claude"
+        tier = 1
+        capabilities = frozenset({"send"})
+
+        def health(self) -> AdapterHealth:
+            return AdapterHealth("claude", 1, True, "claude-socket", "ok")
+
+        def usage_status(self) -> UsageHint:
+            return UsageHint("claude", None, "未取得", "--", "test")
+
+        def dispatch(self, *, invocation_id, topic_slug, instruction, dry_run=True, thread_ref=None):
+            raise DeliveryUnknownError("socket dropped")
+
+    root = tmp_path / "wave4-root"
+    create_topic_workspace(root, slug="w4-topic", title="Wave4検証", repos=["repo-a"], providers=["claude"])
+    res = deck_bridge.enqueue_deck_dispatch(
+        root,
+        {"topicSlug": "w4-topic", "prompt": "テスト実送信", "providers": ["claude"], "dryRun": False},
+        registry=AdapterRegistry(adapters={"claude": _UnknownLiveAdapter()}),
+    )
+    assert res["ok"] is True
+    assert res["deliveryUnknownCount"] == 1
+
+    # journal.json へ delivery-unknown が即 commit され、送達確認ゲートが起動し LedgerDirtyError も出ないこと
+    Journal.load(ensure_topic(root, "w4-topic"))
+    state = deck_bridge.build_deck_state(root, active_slug="w4-topic")
+    assert state["sessions"][0]["deliveryGateReason"] is not None
+
+    # /api/adopt で dirty=True が passed_dirty へ正規化されること
+    monkeypatch.setattr(deck_bridge, "check_ael_spec", lambda _p: {"status": "passed", "dirty": True, "detail": "ok"})
+    adopt_spec(root, "w4-topic", text="Spec v1", reason="理由")
+    prepare_worktree_handoff(
+        root, "w4-topic", target_repo="repo-a", worktree_branch="feat/a",
+        provider="codex", allowed_scope="**", acceptance_criteria=["pytest"],
+    )
+    adopt_spec(root, "w4-topic", text="Spec v2", reason="更新")
+    record_learning(root, "w4-topic", card_id="lc-w4", title="形式検証", status="understood", memo="BFS確認")
+
+    detail = deck_bridge.build_topic_detail(root, "w4-topic")
+    assert detail["ok"] is True
+    assert detail["latestSpecVersion"] == "v2"
+    assert "Spec v2" in detail["latestSpecMarkdown"]
+    assert len(detail["handoffs"]) == 1
+    assert detail["handoffs"][0]["stale"] is True
+    assert detail["learningCards"][0]["cardId"] == "lc-w4"
+
+    # journal.json の repos が空白のみ配列でも IndexError にならないこと
+    jp = root / "minutes" / "w4-topic" / "journal.json"
+    jdata = json.loads(jp.read_text(encoding="utf-8"))
+    jdata["repos"] = ["   ", ""]
+    jp.write_text(json.dumps(jdata, ensure_ascii=False), encoding="utf-8")
+    ws_state = deck_bridge.build_deck_state(root, active_slug="w4-topic")
+    assert ws_state["sessions"][0]["repos"] == [root.name]
+    assert ws_state["sessions"][0]["threads"][0]["repoName"] == root.name
+
+    # HTTP /api/topic-detail & /api/adopt の passed_dirty 正規化
+    root2 = tmp_path / "wave4-http"
+    create_topic_workspace(root2, slug="w4-http", title="Wave4 HTTP", repos=["repo-a"], providers=["codex"])
+    token = "tok-w4"
+    server = deck_bridge.create_server(root2, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        adopt_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/adopt",
+            data=json.dumps({"topicSlug": "w4-http", "text": "S1", "reason": "R1"}).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(adopt_req, timeout=2) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["ael"]["status"] == "passed_dirty"
+
+        detail_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/topic-detail?slug=w4-http",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(detail_req, timeout=2) as resp:
+            dbody = json.loads(resp.read().decode("utf-8"))
+            assert dbody["ok"] is True
+            assert dbody["latestSpecVersion"] == "v1"
+    finally:
+        server.shutdown()
+        server.server_close()
