@@ -423,6 +423,10 @@ class CodexSeatAdapter(_BaseLocalAdapter):
         except (OSError, subprocess.SubprocessError):
             if proc is not None and proc.poll() is None:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1.0)
+                except (OSError, subprocess.SubprocessError):
+                    pass
             return None
         for line in (stdout or "").splitlines():
             try:

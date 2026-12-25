@@ -276,6 +276,32 @@ def test_optional_usage_and_official_rate_limits_parsers() -> None:
     assert parse_claude_rate_limits({}, now=now) is None
 
 
+def test_codex_rpc_probe_reaps_process_on_timeout(monkeypatch) -> None:
+    import subprocess
+    from roundtable import seat_adapters
+
+    events: list[str] = []
+
+    class _FakeProc:
+        def communicate(self, _data: str, timeout: float = 0):
+            raise subprocess.TimeoutExpired(cmd=["codex"], timeout=timeout)
+
+        def poll(self):
+            return None
+
+        def kill(self):
+            events.append("kill")
+
+        def wait(self, timeout: float = 0):
+            events.append("wait")
+            return 0
+
+    monkeypatch.setattr(seat_adapters.subprocess, "Popen", lambda *a, **kw: _FakeProc())
+    adapter = CodexSeatAdapter()
+    assert adapter._probe_rate_limits_rpc("/fake/codex") is None
+    assert events == ["kill", "wait"]
+
+
 def test_ledger_interop_no_dirty_error_and_canonical_seats(tmp_path: Path) -> None:
     import json
     from roundtable.roundtable_os import bind_seat_session

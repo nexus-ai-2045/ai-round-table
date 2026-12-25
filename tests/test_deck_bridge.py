@@ -184,3 +184,102 @@ def test_deck_bridge_http_roundtrip(tmp_path: Path) -> None:
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_review_fixes_mixed_ael_window_hint_and_ledger_dirty_409(tmp_path: Path, monkeypatch) -> None:
+    import time
+    from roundtable import deck_bridge
+    from roundtable.roundtable_os import create_topic_workspace
+
+    # 1) 混在 repo_specs ([pathあり, path=None]) が passed ではなく incomplete を返すこと
+    repo_ok = tmp_path / "repo-ok"
+    repo_ok.mkdir()
+    monkeypatch.setattr(
+        deck_bridge,
+        "check_multi_repo_ael",
+        lambda specs: {
+            "status": "incomplete" if any(not s.get("path") for s in specs) else "passed",
+            "detail": "mock",
+            "repos": specs,
+        },
+    )
+    deck_bridge._AEL_CACHE.clear()
+    deck_bridge._AEL_REFRESHING.clear()
+    specs = [{"name": "repo-ok", "path": str(repo_ok)}, {"name": "repo-none", "path": None}]
+    deck_bridge._get_cached_multi_ael_status(tmp_path, specs)
+    deadline = time.monotonic() + 2.0
+    result = {}
+    while time.monotonic() < deadline:
+        result = deck_bridge._get_cached_multi_ael_status(tmp_path, specs)
+        if result.get("status") != "checking":
+            break
+        time.sleep(0.02)
+    assert result["status"] == "incomplete"
+
+    # 単一 root の dirty=True が passed_dirty へ正規化されること
+    assert deck_bridge._normalize_single_ael_result({"status": "passed", "dirty": True})["status"] == "passed_dirty"
+
+    # 2) window_hint が /api/state に投影され、repoName がトピック対象リポになること
+    # 3) 外部編集による LedgerDirtyError が 409 JSON で返ること
+    root = tmp_path / "managed-root"
+    create_topic_workspace(
+        root,
+        slug="review-fix-topic",
+        title="レビュー修正検証",
+        repos=["product-repo"],
+        providers=["codex"],
+    )
+    token = "tok-review-fix"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        bind_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/bind-seat",
+            data=json.dumps({
+                "topicSlug": "review-fix-topic",
+                "provider": "codex",
+                "threadRef": "11111111-2222-3333-4444-555555555555",
+                "windowHint": "custom-hint-xyz",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(bind_req, timeout=2) as resp:
+            assert resp.status == 200
+
+        state_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state?active_slug=review-fix-topic",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(state_req, timeout=2) as resp:
+            state = json.loads(resp.read().decode("utf-8"))
+            seat = state["sessions"][0]["threads"][0]
+            assert seat["windowHint"] == "custom-hint-xyz"
+            assert seat["repoName"] == "product-repo"
+
+        # journal.json を dispatcher 外で書き換えて dirty 状態を作る
+        jp = root / "minutes" / "review-fix-topic" / "journal.json"
+        jp.write_text(jp.read_text(encoding="utf-8") + "\n", encoding="utf-8")
+
+        adopt_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/adopt",
+            data=json.dumps({
+                "topicSlug": "review-fix-topic",
+                "text": "new spec",
+                "reason": "test dirty",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(adopt_req, timeout=2)
+            assert False, "expected HTTP 409 on LedgerDirtyError"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 409
+            body = json.loads(exc.read().decode("utf-8"))
+            assert body["ok"] is False
+    finally:
+        server.shutdown()
+        server.server_close()

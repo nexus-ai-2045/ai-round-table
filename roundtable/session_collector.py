@@ -119,7 +119,7 @@ def _parse_claude_jsonl(path: Path) -> dict[str, Any] | None:
             if txt.strip():
                 last_assistant = txt
 
-    repo_name = Path(cwd).name if cwd else path.parent.name
+    repo_name = Path(cwd).name if cwd else ""
     return {
         "provider": "claude",
         "threadRef": session_id,

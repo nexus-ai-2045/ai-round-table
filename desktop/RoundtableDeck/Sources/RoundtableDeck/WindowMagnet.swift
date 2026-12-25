@@ -109,7 +109,7 @@ final class WindowMagnetController {
     }
 
     func snapChromeProfileToRight(profileDirectory: String, panelWindow: NSWindow?) -> MagnetOutcome {
-        let validProfile = profileDirectory.range(of: "^(Default|Profile [0-9]+|Guest Profile)$", options: .regularExpression) != nil
+        let validProfile = profileDirectory.range(of: "\\A(Default|Profile [0-9]+|Guest Profile)\\z", options: .regularExpression) != nil
         guard validProfile else {
             return .manualGuideRequired(appName: "Google Chrome", reason: "不正なプロファイル名")
         }

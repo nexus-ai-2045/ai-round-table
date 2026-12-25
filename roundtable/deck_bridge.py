@@ -21,7 +21,8 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from .atomicio import atomic_write
-from .filelock import FileLock
+from .filelock import FileLock, LockTimeout
+from .ledger import LedgerError
 from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
 from .neku_mode import build_role_packets, check_ael_spec, check_multi_repo_ael
 from .paths import topic_dir, validate_slug
@@ -66,10 +67,16 @@ def _extract_hostname(host_header: str) -> str:
     return raw.split(":", 1)[0].lower()
 
 
+def _normalize_single_ael_result(res: dict[str, Any]) -> dict[str, Any]:
+    if res.get("status") == "passed" and res.get("dirty"):
+        return {**res, "status": "passed_dirty"}
+    return res
+
+
 def _get_cached_ael_status(root: Path) -> dict[str, Any]:
     """/api/state をブロックしないよう .ael/ 未構成は即返却し、更新中も直前の有効値を維持する。"""
     if not (root / ".ael").exists():
-        return {"status": "not_configured", "detail": ".ael/ 未構成"}
+        return {"status": "not_configured", "detail": ".ael/ 未構成", "repos": []}
     key = str(root.resolve())
     now = time.monotonic()
     with _AEL_CACHE_LOCK:
@@ -77,12 +84,13 @@ def _get_cached_ael_status(root: Path) -> dict[str, Any]:
         if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
             return cached[1]
         if key in _AEL_REFRESHING:
-            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中"}
+            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
         _AEL_REFRESHING.add(key)
 
     def _runner() -> None:
         try:
-            res = check_ael_spec(root)
+            raw = check_ael_spec(root)
+            res = _normalize_single_ael_result(raw)
         except Exception as exc:  # pragma: no cover - defensive guard
             res = {"status": "error", "detail": str(exc)}
         with _AEL_CACHE_LOCK:
@@ -90,19 +98,23 @@ def _get_cached_ael_status(root: Path) -> dict[str, Any]:
             _AEL_REFRESHING.discard(key)
 
     threading.Thread(target=_runner, daemon=True).start()
-    return cached[1] if cached else {"status": "checking", "detail": "非同期検査中"}
+    return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
 
 
 def _get_cached_multi_ael_status(root: Path, repo_specs: list[dict[str, Any]]) -> dict[str, Any]:
-    """対象リポ群の .ael/ を非同期 TTL キャッシュ付きで並列検査する。"""
-    configured_specs = [
-        s for s in repo_specs
-        if isinstance(s.get("path"), str) and s["path"].strip()
-    ]
-    if not configured_specs:
+    """対象リポ群の .ael/ を非同期 TTL キャッシュ付きで並列検査する。
+
+    混在構成（path あり＋path=None）でも全件を check_multi_repo_ael に渡し、
+    未設定リポを落とさず厳格に incomplete を返す。
+    """
+    has_any_path = any(
+        isinstance(s.get("path"), str) and s["path"].strip()
+        for s in repo_specs
+    )
+    if not has_any_path:
         return _get_cached_ael_status(root)
     cache_key = "multi:" + json.dumps(
-        sorted((str(s.get("name") or ""), str(s.get("path") or "")) for s in configured_specs),
+        sorted((str(s.get("name") or ""), str(s.get("path") or "")) for s in repo_specs),
         ensure_ascii=False,
     )
     now = time.monotonic()
@@ -116,7 +128,7 @@ def _get_cached_multi_ael_status(root: Path, repo_specs: list[dict[str, Any]]) -
 
     def _runner() -> None:
         try:
-            res = check_multi_repo_ael(configured_specs)
+            res = check_multi_repo_ael(repo_specs)
         except Exception as exc:  # pragma: no cover - defensive guard
             res = {"status": "error", "detail": str(exc), "repos": []}
         with _AEL_CACHE_LOCK:
@@ -178,6 +190,42 @@ def build_deck_state(
 
             os_summary = summarize_topic_os_state(root, slug)
             tdir = root / "minutes" / slug
+            journal_meta: dict[str, Any] = {}
+            try:
+                jp = tdir / "journal.json"
+                if jp.exists():
+                    loaded_j = json.loads(jp.read_text(encoding="utf-8"))
+                    if isinstance(loaded_j, dict):
+                        journal_meta = loaded_j
+            except (OSError, ValueError):
+                journal_meta = {}
+
+            raw_seats_meta: dict[str, dict[str, Any]] = {}
+            try:
+                sp = tdir / "seats.json"
+                if sp.exists():
+                    loaded_s = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(loaded_s, dict):
+                        raw_seats_meta = {
+                            str(k): v for k, v in loaded_s.items() if isinstance(v, dict)
+                        }
+            except (OSError, ValueError):
+                raw_seats_meta = {}
+
+            raw_repos = journal_meta.get("repos")
+            topic_repos = (
+                [str(r) for r in raw_repos if str(r).strip()]
+                if isinstance(raw_repos, list) and raw_repos
+                else [root.name]
+            )
+            raw_specs = journal_meta.get("repo_specs")
+            topic_repo_specs = (
+                [s for s in raw_specs if isinstance(s, dict)]
+                if isinstance(raw_specs, list)
+                else [{"name": r, "path": None} for r in topic_repos]
+            )
+            topic_title = str(journal_meta.get("title") or slug).strip() or slug
+
             collected_by_seat, comparison_notes = _read_collected_opinions(tdir)
             threads: list[dict[str, Any]] = []
             inv_by_participant: dict[str, list[dict[str, Any]]] = {}
@@ -196,6 +244,7 @@ def build_deck_state(
                     provider = "claude"
                 part_key = str(seat.get("participant") or provider)
                 seat_id = str(seat.get("id") or f"{slug}-{part_key}")
+                raw_seat = raw_seats_meta.get(seat_id, {})
                 invs = inv_by_participant.get(part_key, [])
                 latest_state = str(invs[-1].get("state")) if invs else "idle"
                 collected_item = collected_by_seat.get(seat_id)
@@ -219,7 +268,7 @@ def build_deck_state(
                     "provider": provider,
                     "role": default_role,
                     "title": str(seat.get("title") or part_key),
-                    "repoName": root.name,
+                    "repoName": topic_repos[0],
                     "status": mapped,
                     "updatedAgo": f"R{exported['topic'].get('round') or 1}",
                     "isSubthread": False,
@@ -227,33 +276,9 @@ def build_deck_state(
                     "keyPoints": key_points,
                     "hasCollectedAnswer": has_collected,
                     "answerUpdatedAt": answer_updated_at,
-                    "windowHint": seat.get("window_hint") or seat.get("title") or root.name,
-                    "threadRef": seat.get("conversation_id") or seat.get("thread_ref"),
+                    "windowHint": raw_seat.get("window_hint") or seat.get("title") or topic_repos[0],
+                    "threadRef": seat.get("conversation_id") or raw_seat.get("thread_ref"),
                 })
-
-            journal_meta: dict[str, Any] = {}
-            try:
-                jp = tdir / "journal.json"
-                if jp.exists():
-                    loaded_j = json.loads(jp.read_text(encoding="utf-8"))
-                    if isinstance(loaded_j, dict):
-                        journal_meta = loaded_j
-            except (OSError, ValueError):
-                journal_meta = {}
-
-            raw_repos = journal_meta.get("repos")
-            topic_repos = (
-                [str(r) for r in raw_repos if str(r).strip()]
-                if isinstance(raw_repos, list) and raw_repos
-                else [root.name]
-            )
-            raw_specs = journal_meta.get("repo_specs")
-            topic_repo_specs = (
-                [s for s in raw_specs if isinstance(s, dict)]
-                if isinstance(raw_specs, list)
-                else [{"name": r, "path": None} for r in topic_repos]
-            )
-            topic_title = str(journal_meta.get("title") or slug).strip() or slug
 
             has_unknown = any(t["status"] == "waitingHuman" for t in threads)
             done_count = sum(1 for t in threads if t["status"] == "done")
@@ -556,6 +581,8 @@ def make_handler(
                         providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
                     )
                     self._send_json(200, {"ok": True, "topic": created})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -573,6 +600,8 @@ def make_handler(
                         display_title=(str(payload.get("title")) if payload.get("title") else None),
                     )
                     self._send_json(200, {"ok": True, "binding": res})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -582,6 +611,8 @@ def make_handler(
                     slug = str(payload.get("topicSlug") or "").strip()
                     collected = collect_topic_responses(root, slug)
                     self._send_json(200, {"ok": True, **collected})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -603,14 +634,19 @@ def make_handler(
                         quoted_opinions=raw_quotes or [],
                     )
                     self._send_json(200, {"ok": True, "relay": relayed})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
 
             if self.path == "/api/dispatch":
-                result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
-                status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
-                self._send_json(status_code, result)
+                try:
+                    result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
+                    status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
+                    self._send_json(status_code, result)
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 return
 
             if self.path == "/api/adopt":
@@ -633,6 +669,8 @@ def make_handler(
                         "sqlew": sync_res,
                         "ael": ael_res,
                     })
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -649,6 +687,8 @@ def make_handler(
                         memo=str(payload.get("memo") or ""),
                     )
                     self._send_json(200, {"ok": True, "learning": rec})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -666,6 +706,8 @@ def make_handler(
                         acceptance_criteria=payload.get("acceptanceCriteria") or [],
                     )
                     self._send_json(200, {"ok": True, "handoff": rec})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return

@@ -122,3 +122,20 @@ def test_bind_collect_and_state_projection_show_real_summaries(tmp_path: Path) -
     assert "CSRF対策" in by_prov["claude"]["summary"]
     assert by_prov["claude"]["hasCollectedAnswer"] is True
     assert "上部タブを廃止" in by_prov["codex"]["summary"]
+
+
+def test_claude_jsonl_without_cwd_does_not_leak_parent_dir(tmp_path: Path) -> None:
+    proj_dir = tmp_path / "claude" / "projects" / "-Users-example-secret-repo"
+    proj_dir.mkdir(parents=True)
+    sid = "dddddddd-1111-2222-3333-777777777777"
+    (proj_dir / f"{sid}.jsonl").write_text(
+        json.dumps({"type": "user", "message": {"content": "hello"}}) + "\n",
+        encoding="utf-8",
+    )
+    found = discover_local_sessions(
+        claude_projects_dir=tmp_path / "claude" / "projects",
+        codex_sessions_dir=tmp_path / "missing-codex",
+        antigravity_brain_dir=tmp_path / "missing-agy",
+    )
+    assert len(found) == 1
+    assert found[0]["repoName"] == ""

@@ -115,8 +115,12 @@ final class BridgeClient: Sendable {
         return fallback
     }
 
-    func fetchState() async -> DeckState? {
-        let url = baseURL.appendingPathComponent("api/state")
+    func fetchState(activeSlug: String? = nil) async -> DeckState? {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/state"), resolvingAgainstBaseURL: false)
+        if let slug = activeSlug?.trimmingCharacters(in: .whitespacesAndNewlines), !slug.isEmpty {
+            comps?.queryItems = [URLQueryItem(name: "active_slug", value: slug)]
+        }
+        guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 2.0
         applyHeaders(&req)
