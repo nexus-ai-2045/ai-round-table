@@ -34,7 +34,7 @@ flowchart TB
         DECK["全AI稼働・残枠バー（Claude / Codex / Antigravity / Cursor / Grok / ChatGPT）"]
         TRACK["下ごしらえ ⇄ 人間裁定 追跡タイムライン"]
         GATE_UI["停止ゲート画面（二案比較・2層評価・裁定・学習カード）"]
-        VOICE["音声入力（Kanary CLI ローカルIPC）"]
+        VOICE["音声入力（外部ローカル音声連携：任意）"]
         VOICE --> TRACK
     end
 
@@ -269,7 +269,7 @@ class SeatAdapter(Protocol):
 | **Phase 1: コア契約・ねくモード・2層評価** | `roundtable/schema.py`, `journal.py`, `packet.py`, `neku_mode.py`(新規) | 意見 JSON v2 バリデータ、`human_actions` 拡張、`neku-mode` パケット生成、単体テスト＋既存回帰テスト全通過 |
 | **Phase 2: `SeatAdapter` 統一 ＆ `T3CodeAdapter`** | `roundtable/adapters/`(新規), `relay.py` | 既存3席（Codex/Claude/Grok）を `SeatAdapter` 化＋`T3CodeAdapter`（`t3 thread`）実装。1議題に3〜5 AI 混在で送受信一巡を確認 |
 | **Phase 3: 外部 MCP 連携（`nexus-memory-graph` / `sqlew`）＆ 隔離実装** | `roundtable/mcp_bridge.py`(新規), `handoff_impl.py`(新規) | Prep / `teach` 時の `nexus-memory-graph` 読取り（3秒タイムアウトで Fail-Open）、`workspace.adopt` 時の `sqlew` 冪等同期、`worktree` 実装受渡しと `stale` 検知 |
-| **Phase 4: 統合コックピット UI ＆ `Kanary` 音声起票** | ローカル Web UI（`chat-panels` 参考）＋ `Kanary` CLI 連携 | 全AI残枠バー・下ごしらえ/人間裁定2ペイン・学習カード棚・音声起票が1画面で動作 |
+| **Phase 4: 統合コックピット UI ＆ 音声起票** | ローカル UI（`chat-panels` 参考）＋ 外部音声連携（任意） | 全AI残枠バー・下ごしらえ/人間裁定2ペイン・学習カード棚・音声起票が1画面で動作 |
 
 ---
 

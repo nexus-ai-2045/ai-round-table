@@ -274,7 +274,7 @@ class CodexSeatAdapter(_BaseLocalAdapter):
         if not self._logs_db_path.exists():
             return super().usage_status()
         try:
-            conn = sqlite3.connect(f"file:{self._logs_db_path}?mode=ro", uri=True, timeout=0.2)
+            conn = sqlite3.connect(f"{self._logs_db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=0.2)
             try:
                 rows = conn.execute(
                     """

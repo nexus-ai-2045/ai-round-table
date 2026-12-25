@@ -5,6 +5,7 @@
 """
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from dataclasses import dataclass
@@ -83,6 +84,25 @@ MODE_SPECS: dict[str, NekuModeSpec] = {
 
 _LABEL_TO_KEY = {spec.label: key for key, spec in MODE_SPECS.items()}
 
+_PLAYBOOK_BY_MODE: dict[str, str] = {
+    "design": "feature",
+    "research": "investigation",
+    "implement": "feature",
+    "review": "shipping",
+}
+
+_NEX_MODE_ALIASES: dict[str, str] = {
+    "feature": "design",
+    "investigation": "research",
+    "bug-fix": "implement",
+    "bugfix": "implement",
+    "refactoring": "implement",
+    "shipping": "review",
+    "修正": "implement",
+    "マージ": "review",
+    "pr": "review",
+}
+
 
 def resolve_mode(mode_name: str) -> NekuModeSpec:
     normalized = (mode_name or "").strip().lower()
@@ -90,7 +110,42 @@ def resolve_mode(mode_name: str) -> NekuModeSpec:
         return MODE_SPECS[normalized]
     if mode_name in _LABEL_TO_KEY:
         return MODE_SPECS[_LABEL_TO_KEY[mode_name]]
+    if normalized in _NEX_MODE_ALIASES:
+        return MODE_SPECS[_NEX_MODE_ALIASES[normalized]]
+    if mode_name in _NEX_MODE_ALIASES:
+        return MODE_SPECS[_NEX_MODE_ALIASES[mode_name]]
     return MODE_SPECS["design"]
+
+
+def discover_nex_mode_skill(search_dirs: list[Path] | None = None) -> dict[str, Any]:
+    """nexus-ai-skills 由来の最新 nex-mode スキルを Fail-Open で検出する。"""
+    if search_dirs is not None:
+        candidates = list(search_dirs)
+    else:
+        candidates = []
+        env_dir = os.environ.get("NEX_MODE_SKILL_DIR")
+        if env_dir:
+            candidates.append(Path(env_dir))
+        home = Path.home()
+        candidates.extend([
+            home / ".agents" / "skills" / "nex-mode",
+            home / ".claude" / "skills" / "nex-mode",
+        ])
+
+    for candidate in candidates:
+        skill_md = candidate / "SKILL.md"
+        if skill_md.is_file():
+            has_find_steps = (candidate / "scripts" / "find_steps.py").is_file()
+            return {
+                "available": True,
+                "skill_name": "nex-mode",
+                "has_find_steps": has_find_steps,
+            }
+    return {
+        "available": False,
+        "skill_name": "nex-mode",
+        "has_find_steps": False,
+    }
 
 
 def build_role_packets(
@@ -129,6 +184,8 @@ def build_role_packets(
     return {
         "mode_key": spec.mode_key,
         "mode_label": spec.label,
+        "playbook": _PLAYBOOK_BY_MODE.get(spec.mode_key, "feature"),
+        "nex_mode_skill": discover_nex_mode_skill(),
         "pstack_flow": list(spec.pstack_flow),
         "require_decision_gate": spec.require_decision_gate,
         "require_ael_check": spec.require_ael_check,

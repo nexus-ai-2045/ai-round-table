@@ -15,10 +15,10 @@
 
 ### バックエンド（Python 標準ライブラリ中心・常駐ローカル HTTP ブリッジ）
 - `roundtable/deck_bridge.py`：`127.0.0.1:8765` で SSOT 投影・ディスパッチ・採否・学習棚・`worktree` 受渡し・引用リレー・新規話題・アダプタ/残量 API を 1〜5ms で提供
-- `roundtable/neku_mode.py`：`pstack × neku-mode`（設計 / 調査 / 実装 / レビュー）別の役割パケット自動展開と `ael check`（[ael.sh](https://ael.sh)）決定論的仕様チェック
+- `roundtable/neku_mode.py`：`pstack × nex-mode`（`nexus-ai-skills` 由来の `SKILL.md` 動的参照＋プレイブック対応、設計 / 調査 / 実装 / レビュー・修正 / マージ / PR）別の役割パケット自動展開と `ael check`（[ael.sh](https://ael.sh)）決定論的仕様チェック
 - `roundtable/seat_adapters.py`：6 プロバイダ＋`ManualTier3SeatAdapter` 統一層（`PreflightUnavailableError` のみ安全縮退、`DeliveryUnknownError` は自動再送・自動縮退を禁止）、`agy usage`（60 秒 TTL 非同期キャッシュ）＆ Codex SQLite read-only 残量プローブ
 - `roundtable/roundtable_os.py`：意見 JSON v2 検証、人間裁定 `Spec vN` 不変版生成、2 層評価、学習カード棚、隔離 `worktree` 受渡し＋`stale` 版ズレ検知
-- `roundtable/mcp_bridge.py`：`nexus-memory-graph`（3 秒 Fail-Open 読取り）＆ `sqlew`（冪等同期・オフライン時 `pending`）。Kanary は完全分離済み。
+- `roundtable/mcp_bridge.py`：`nexus-memory-graph`（3 秒 Fail-Open 読取り）＆ `sqlew`（冪等同期・オフライン時 `pending`）。
 
 ---
 
