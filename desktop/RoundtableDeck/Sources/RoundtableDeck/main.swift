@@ -505,6 +505,11 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         NSApp.activate(ignoringOtherApps: true)
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        pollTimer?.invalidate()
+        pollTimer = nil
+    }
+
     func windowDidResize(_ notification: Notification) {
         resizeDebounceWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in

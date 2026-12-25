@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roundtable Deck 形式検証ツール（有界 BFS 状態空間検査 + 実コード差分検証）。
 
-Java/TLC 未導入の環境でも依存ゼロ・数秒で決定論的に実行でき、6つの核心不変条件について
+Java/TLC 未導入の環境でも依存ゼロ・数秒で決定論的に実行でき、8つの核心不変条件について
 1) 有界状態空間上の全到達可能インターリービングを網羅探索し、
 2) 実際の Python モジュール（roundtable_os / deck_bridge / seat_adapters / neku_mode）を
    直接駆動してモデルと実コードの乖離（違反）を検出する。
@@ -473,6 +473,8 @@ def main(argv: list[str] | None = None) -> int:
         "ael_model_cases": model["ael_model_cases"],
         "invariants": [
             "NoRetryOnDeliveryUnknown",
+            "ClaimBeforeSend",
+            "AtMostOneSend",
             "NoSilentQueueOverwrite",
             "GateSeparation",
             "LedgerCleanAfterMutation",

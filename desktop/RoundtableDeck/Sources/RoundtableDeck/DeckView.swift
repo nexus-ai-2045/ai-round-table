@@ -14,6 +14,7 @@ final class DeckViewModel: ObservableObject {
     @Published var promptText: String = ""
     @Published var selectedMode: PStackMode = .design
     @Published var dispatchDryRun: Bool = true
+    @Published var isDispatching: Bool = false
     @Published var chromeProfiles: [ChromeProfileInfo]
     @Published var discoveredSessions: [DiscoveredSession] = []
     @Published var excludedSeatIds: Set<String> = []
@@ -363,8 +364,12 @@ struct DeckRootView: View {
                         .contentShape(Rectangle())
                         .onTapGesture {
                             viewModel.state.activeSessionId = sess.id
+                            viewModel.topicDetail = nil
                             if let firstThread = sess.threads.first {
                                 viewModel.state.activeRightProvider = firstThread.provider
+                            }
+                            if viewModel.showDetailDrawer {
+                                onLoadTopicDetail?(sess.slug)
                             }
                         }
                     }
@@ -1039,37 +1044,42 @@ struct DeckRootView: View {
 
                 Button {
                     let text = viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !text.isEmpty, !targets.isEmpty else { return }
+                    guard !text.isEmpty, !targets.isEmpty, !viewModel.isDispatching else { return }
                     let currentDryRun = viewModel.dispatchDryRun
+                    // 二重実送信を防ぐため、送信開始時点で即ロック＋準備のみへ戻す
+                    viewModel.isDispatching = true
+                    if !currentDryRun {
+                        viewModel.dispatchDryRun = true
+                    }
                     if let handler = onDispatchPrompt {
                         handler(text, viewModel.selectedMode, targets, currentDryRun) { ok in
+                            viewModel.isDispatching = false
                             if ok {
                                 viewModel.promptText = ""
                             }
-                            if !currentDryRun {
-                                viewModel.dispatchDryRun = true
-                            }
                         }
+                    } else {
+                        viewModel.isDispatching = false
                     }
                 } label: {
                     HStack(spacing: 4) {
-                        Image(systemName: "paperplane.fill")
+                        Image(systemName: viewModel.isDispatching ? "hourglass" : "paperplane.fill")
                             .font(.system(size: 10.5))
-                        Text(isLive ? "実送信" : "分散送信")
+                        Text(viewModel.isDispatching ? "送信中..." : (isLive ? "実送信" : "分散送信"))
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
                     .background(
-                        targets.isEmpty
+                        (targets.isEmpty || viewModel.isDispatching)
                             ? Color.gray.opacity(0.4)
                             : (isLive ? Color(red: 0.82, green: 0.30, blue: 0.25) : Color(red: 0.25, green: 0.52, blue: 0.96))
                     )
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)
-                .disabled(targets.isEmpty)
+                .disabled(targets.isEmpty || viewModel.isDispatching)
             }
         }
         .padding(.horizontal, 12)

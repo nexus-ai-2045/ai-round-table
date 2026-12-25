@@ -406,6 +406,9 @@ class ClaudeSeatAdapter(_BaseLocalAdapter):
         msg_id = f"cc-msg-{uuid.uuid4().hex}"
         try:
             claude_socket.issue_receipt(target, inv_hex, "claude", msg_id)
+        except (OSError, ValueError) as exc:
+            raise PreflightUnavailableError(f"Claude 送信前検査失敗: {exc}") from exc
+        try:
             sent = claude_socket.send(target, instruction, msg_id)
         except ValueError as exc:
             raise PreflightUnavailableError(f"Claude 送信前検査失敗: {exc}") from exc

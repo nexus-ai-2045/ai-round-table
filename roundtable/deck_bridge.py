@@ -459,25 +459,6 @@ def enqueue_deck_dispatch(
     raw_idemp = str(payload.get("idempotencyKey") or "").strip()
     idempotency_key = raw_idemp[:64] if raw_idemp else ""
 
-    # AtMostOneSend: 同一 idempotencyKey の二重送信を構造的に拒否する
-    if idempotency_key:
-        jp_check = tdir / "journal.json"
-        if jp_check.exists():
-            try:
-                j_existing = json.loads(jp_check.read_text(encoding="utf-8"))
-                invs_existing = j_existing.get("invocations") if isinstance(j_existing, dict) else {}
-                if isinstance(invs_existing, dict) and any(
-                    isinstance(v, dict) and v.get("idempotency_key") == idempotency_key
-                    for v in invs_existing.values()
-                ):
-                    return {
-                        "ok": False,
-                        "status_code": 409,
-                        "message": "同一 idempotencyKey の依頼は既に予約・送信済みです（二重送信防止）",
-                    }
-            except (OSError, ValueError):
-                pass
-
     # 破損キューファイルがある場合は送信予約・実送信に入る前に fail-closed で停止する
     queue_dir = tdir / "scratch"
     queue_path = queue_dir / "deck_dispatch_queue.json"
@@ -505,11 +486,16 @@ def enqueue_deck_dispatch(
         repos=[root.name],
     )
 
-    # ClaimBeforeSend: 実送信時は送信前に journal.json へ予約 claim を commit する
+    # ClaimBeforeSend + AtMostOneSend: 実送信時は FileLock 下で重複検査と予約 claim 作成を原子的に行う
     inv_ids = [f"deck-{uuid.uuid4().hex[:8]}" for _ in plan["packets"]]
     if not dry_run:
-        def _reserve_claims(_tdir: Path, journal: dict[str, Any]) -> None:
+        def _reserve_claims(_tdir: Path, journal: dict[str, Any]) -> bool:
             invs = journal.setdefault("invocations", {})
+            if idempotency_key and any(
+                isinstance(v, dict) and v.get("idempotency_key") == idempotency_key
+                for v in invs.values()
+            ):
+                return False
             cur_round = int(journal.get("round") or 1)
             for pkt, inv_id in zip(plan["packets"], inv_ids):
                 claim_field = (
@@ -527,13 +513,20 @@ def enqueue_deck_dispatch(
                 if idempotency_key:
                     rec_entry["idempotency_key"] = idempotency_key
                 invs[inv_id] = rec_entry
+            return True
 
-        _update_journal(
+        reserved = _update_journal(
             root,
             slug,
             _reserve_claims,
             commit_message=f"roundtable-os: claim before send ({slug})",
         )
+        if not reserved:
+            return {
+                "ok": False,
+                "status_code": 409,
+                "message": "同一 idempotencyKey の依頼は既に予約・送信済みです（二重送信防止）",
+            }
 
     receipts: list[dict[str, Any]] = []
     unknown_receipts: list[dict[str, Any]] = []

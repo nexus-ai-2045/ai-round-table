@@ -1,6 +1,6 @@
 ---
 name: verify-roundtable-formal
-description: "Roundtable Deck の6つの核心不変条件（送達不明時の再送禁止・破損キュー保護・ゲート分離・台帳整合・Spec版ズレ検知・複数リポAEL厳格集約）を有界 BFS 状態空間検査と実コード差分検証で確認する。roundtable_os.py / deck_bridge.py / seat_adapters.py / neku_mode.py の状態遷移・キュー・採否・AEL を変更した時に使う。"
+description: "Roundtable Deck の8つの核心不変条件（送達不明時の再送禁止・事前予約ClaimBeforeSend・二重送信防止AtMostOneSend・破損キュー保護・ゲート分離・台帳整合・Spec版ズレ検知・複数リポAEL厳格集約）を有界 BFS 状態空間検査と実コード差分検証で確認する。roundtable_os.py / deck_bridge.py / seat_adapters.py / neku_mode.py の状態遷移・キュー・採否・AEL を変更した時に使う。"
 ---
 
 # Roundtable Deck 形式検証
