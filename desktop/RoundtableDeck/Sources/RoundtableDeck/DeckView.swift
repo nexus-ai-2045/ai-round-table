@@ -1,20 +1,36 @@
 import Combine
 import SwiftUI
 
+enum DetailTab: String, CaseIterable, Identifiable, Sendable {
+    case spec = "Spec"
+    case handoff = "受渡"
+    case learning = "学習棚"
+    var id: String { rawValue }
+}
+
 @MainActor
 final class DeckViewModel: ObservableObject {
     @Published var state: DeckState
     @Published var promptText: String = ""
     @Published var selectedMode: PStackMode = .design
+    @Published var dispatchDryRun: Bool = true
     @Published var chromeProfiles: [ChromeProfileInfo]
     @Published var discoveredSessions: [DiscoveredSession] = []
     @Published var excludedSeatIds: Set<String> = []
     @Published var showNewTopicSheet: Bool = false
     @Published var newTopicTitle: String = ""
     @Published var newTopicRepos: String = "ai-round-table, nexus_ai"
+    @Published var newTopicRepoSpecs: [RepoSpecItem] = []
     @Published var showAdoptForm: Bool = false
     @Published var adoptSpecText: String = ""
     @Published var adoptReasonText: String = ""
+    @Published var showDetailDrawer: Bool = false
+    @Published var detailTab: DetailTab = .spec
+    @Published var topicDetail: TopicDetailResponse? = nil
+    @Published var handoffBranch: String = ""
+    @Published var handoffScope: String = "roundtable/**"
+    @Published var learningTitle: String = ""
+    @Published var learningMemo: String = ""
 
     init(state: DeckState, chromeProfiles: [ChromeProfileInfo] = ChromeProfileDiscovery.loadLocalProfiles()) {
         self.state = state
@@ -43,13 +59,18 @@ struct DeckRootView: View {
     var onSnapThread: ((SeatThread) -> Void)?
     var onSnapChromeProfile: ((String) -> Void)?
     var onToggleWidthMode: ((PanelWidthMode) -> Void)?
-    var onDispatchPrompt: ((String, PStackMode, [String], @escaping @MainActor (Bool) -> Void) -> Void)?
-    var onCreateTopic: ((String, [String]) -> Void)?
+    var onDispatchPrompt: ((String, PStackMode, [String], Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
+    var onCreateTopic: ((String, [RepoSpecItem]) -> Void)?
     var onAdoptSpec: ((String, String) -> Void)?
     var onRelayRound: ((String, [String]) -> Void)?
     var onCollectResponses: (() -> Void)?
     var onDiscoverSessions: (() -> Void)?
     var onBindSession: ((SeatThread, DiscoveredSession) -> Void)?
+    var onLoadTopicDetail: ((String) -> Void)?
+    var onHandoffImpl: ((String, String) -> Void)?
+    var onRecordLearning: ((String, String, String) -> Void)?
+    var onCopyPrompt: ((String) -> Void)?
+    var onPickRepoFolder: (() -> RepoSpecItem?)?
 
     private var state: DeckState { viewModel.state }
 
@@ -250,16 +271,29 @@ struct DeckRootView: View {
                         .padding(5)
                         .background(Color.white.opacity(0.06))
                         .clipShape(RoundedRectangle(cornerRadius: 5))
-                    HStack {
+                    HStack(spacing: 4) {
+                        Button("フォルダ") {
+                            if let picked = onPickRepoFolder?(),
+                               !viewModel.newTopicRepoSpecs.contains(where: { $0.path == picked.path }) {
+                                viewModel.newTopicRepoSpecs.append(picked)
+                            }
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
                         Button("作成") {
                             let t = viewModel.newTopicTitle.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !t.isEmpty else { return }
-                            let repos = viewModel.newTopicRepos
-                                .split(separator: ",")
-                                .map { $0.trimmingCharacters(in: .whitespaces) }
-                                .filter { !$0.isEmpty }
-                            onCreateTopic?(t, repos)
+                            var specs = viewModel.newTopicRepoSpecs
+                            if specs.isEmpty {
+                                specs = viewModel.newTopicRepos
+                                    .split(separator: ",")
+                                    .map { $0.trimmingCharacters(in: .whitespaces) }
+                                    .filter { !$0.isEmpty }
+                                    .map { RepoSpecItem(name: $0, path: nil) }
+                            }
+                            onCreateTopic?(t, specs)
                             viewModel.newTopicTitle = ""
+                            viewModel.newTopicRepoSpecs = []
                             viewModel.showNewTopicSheet = false
                         }
                         .buttonStyle(.borderedProminent)
@@ -267,6 +301,12 @@ struct DeckRootView: View {
                         Button("閉じる") { viewModel.showNewTopicSheet = false }
                             .buttonStyle(.bordered)
                             .controlSize(.mini)
+                    }
+                    if !viewModel.newTopicRepoSpecs.isEmpty {
+                        Text(viewModel.newTopicRepoSpecs.map { $0.name }.joined(separator: ", "))
+                            .font(.system(size: 9, design: .monospaced))
+                            .foregroundColor(.green.opacity(0.85))
+                            .lineLimit(1)
                     }
                 }
                 .padding(8)
@@ -344,6 +384,9 @@ struct DeckRootView: View {
                 VStack(alignment: .leading, spacing: 9) {
                     if let session = state.activeSession {
                         activeSessionBanner(session)
+                        if viewModel.showDetailDrawer {
+                            detailDrawerCard(session)
+                        }
                         if let deliveryGate = session.deliveryGateReason {
                             deliveryGateCard(deliveryGate)
                         }
@@ -391,6 +434,27 @@ struct DeckRootView: View {
             .menuStyle(.borderlessButton)
 
             Spacer()
+
+            Button {
+                viewModel.showDetailDrawer.toggle()
+                if viewModel.showDetailDrawer, let slug = state.activeSession?.slug {
+                    onLoadTopicDetail?(slug)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: viewModel.showDetailDrawer ? "sidebar.right" : "doc.text")
+                        .font(.system(size: 9.5))
+                    Text("詳細")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(viewModel.showDetailDrawer ? .white : .white.opacity(0.84))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(viewModel.showDetailDrawer ? Color.blue.opacity(0.32) : Color.white.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("採用 Spec・worktree 受渡・学習カード棚を開閉")
 
             Button {
                 onCollectResponses?()
@@ -476,6 +540,136 @@ struct DeckRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
+    private func detailDrawerCard(_ session: RoundtableSession) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 5) {
+                ForEach(DetailTab.allCases) { tab in
+                    let active = (viewModel.detailTab == tab)
+                    Button {
+                        viewModel.detailTab = tab
+                    } label: {
+                        Text(tab.rawValue)
+                            .font(.system(size: 10, weight: active ? .bold : .medium))
+                            .foregroundColor(active ? .white : .white.opacity(0.65))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3.5)
+                            .background(active ? Color.blue.opacity(0.35) : Color.white.opacity(0.05))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    .buttonStyle(.plain)
+                }
+                Spacer()
+                if let stale = viewModel.topicDetail?.staleCount, stale > 0 {
+                    Text("版ズレ \(stale)")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.orange.opacity(0.24))
+                        .foregroundColor(.orange)
+                        .clipShape(Capsule())
+                }
+            }
+
+            if let detail = viewModel.topicDetail {
+                switch viewModel.detailTab {
+                case .spec:
+                    if let ver = detail.latestSpecVersion {
+                        Text("最新採用版: \(ver)")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundColor(Color(red: 0.55, green: 0.90, blue: 0.65))
+                        Text(detail.latestSpecMarkdown.isEmpty ? "（本文なし）" : detail.latestSpecMarkdown)
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundColor(.white.opacity(0.86))
+                            .lineLimit(8)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(7)
+                            .background(Color.black.opacity(0.22))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                    } else {
+                        Text("まだ採用された Spec はありません。")
+                            .font(.system(size: 10))
+                            .foregroundColor(.white.opacity(0.55))
+                    }
+                case .handoff:
+                    ForEach(detail.handoffs.prefix(3)) { h in
+                        HStack {
+                            Text("\(h.worktreeBranch) (\(h.specVersion))")
+                                .font(.system(size: 10, design: .monospaced))
+                                .lineLimit(1)
+                            Spacer()
+                            if h.stale {
+                                Text("stale")
+                                    .font(.system(size: 8.5, weight: .bold))
+                                    .foregroundColor(.orange)
+                            }
+                            Text(h.provider)
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.white.opacity(0.6))
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("ブランチ名 (例: feat/\(session.slug))", text: $viewModel.handoffBranch)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 10))
+                            .padding(5)
+                            .background(Color.black.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        Button("受渡記録") {
+                            let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+                            onHandoffImpl?(br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                            viewModel.handoffBranch = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                case .learning:
+                    ForEach(detail.learningCards.prefix(4)) { c in
+                        HStack(spacing: 6) {
+                            Image(systemName: c.status == "understood" ? "checkmark.circle.fill" : "bookmark.fill")
+                                .font(.system(size: 9.5))
+                                .foregroundColor(c.status == "understood" ? .green : .yellow)
+                            Text(c.title)
+                                .font(.system(size: 10))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(c.status == "understood" ? "理解済" : "後で")
+                                .font(.system(size: 9))
+                                .foregroundColor(.white.opacity(0.55))
+                        }
+                    }
+                    HStack(spacing: 6) {
+                        TextField("学びのタイトル...", text: $viewModel.learningTitle)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 10))
+                            .padding(5)
+                            .background(Color.black.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        Button("理解済") {
+                            let t = viewModel.learningTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+                            guard !t.isEmpty else { return }
+                            onRecordLearning?(t, "understood", viewModel.learningMemo)
+                            viewModel.learningTitle = ""
+                            viewModel.learningMemo = ""
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
+            } else {
+                Text("詳細データを読み込み中...")
+                    .font(.system(size: 10))
+                    .foregroundColor(.white.opacity(0.55))
+            }
+        }
+        .padding(10)
+        .background(Color.blue.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(Color.blue.opacity(0.32), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
     private func deliveryGateCard(_ reason: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
@@ -490,6 +684,27 @@ struct DeckRootView: View {
                 .font(.system(size: 10.5))
                 .foregroundColor(.white.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
+
+            Button {
+                viewModel.showDetailDrawer.toggle()
+                if viewModel.showDetailDrawer, let slug = state.activeSession?.slug {
+                    onLoadTopicDetail?(slug)
+                }
+            } label: {
+                HStack(spacing: 3) {
+                    Image(systemName: viewModel.showDetailDrawer ? "sidebar.right" : "doc.text")
+                        .font(.system(size: 9.5))
+                    Text("詳細")
+                        .font(.system(size: 10, weight: .semibold))
+                }
+                .foregroundColor(viewModel.showDetailDrawer ? .white : .white.opacity(0.84))
+                .padding(.horizontal, 7)
+                .padding(.vertical, 4)
+                .background(viewModel.showDetailDrawer ? Color.blue.opacity(0.32) : Color.white.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("採用 Spec・worktree 受渡・学習カード棚を開閉")
 
             Button {
                 onCollectResponses?()
@@ -770,11 +985,27 @@ struct DeckRootView: View {
 
     private var composerSection: some View {
         let targets = viewModel.selectedTargetProviders()
+        let isLive = !viewModel.dispatchDryRun
         return VStack(alignment: .leading, spacing: 5) {
-            HStack {
+            HStack(spacing: 6) {
                 Text("送信先: \(targets.count)席 (\(viewModel.selectedMode.rawValue))")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(targets.isEmpty ? .orange : .white.opacity(0.66))
+
+                Button {
+                    viewModel.dispatchDryRun.toggle()
+                } label: {
+                    Text(isLive ? "実送信" : "準備のみ")
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(isLive ? Color.red.opacity(0.28) : Color.white.opacity(0.08))
+                        .foregroundColor(isLive ? Color(red: 1.0, green: 0.65, blue: 0.65) : .white.opacity(0.78))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .help("準備のみ（安全）⇄ 実送信（Tier 1 送信後自動で準備のみへ戻る）")
+
                 Spacer()
                 Text(state.magnetStatusText)
                     .font(.system(size: 9.5))
@@ -782,7 +1013,7 @@ struct DeckRootView: View {
                     .lineLimit(1)
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: 6) {
                 TextField("この話題への指示・合議テーマを入力...", text: $viewModel.promptText)
                     .textFieldStyle(.plain)
                     .font(.system(size: 11.5))
@@ -793,11 +1024,30 @@ struct DeckRootView: View {
 
                 Button {
                     let text = viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !text.isEmpty else { return }
+                    onCopyPrompt?(text)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(.white.opacity(0.8))
+                        .padding(7.5)
+                        .background(Color.white.opacity(0.08))
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                }
+                .buttonStyle(.plain)
+                .help("手動貼付用に入力をクリップボードへコピー")
+
+                Button {
+                    let text = viewModel.promptText.trimmingCharacters(in: .whitespacesAndNewlines)
                     guard !text.isEmpty, !targets.isEmpty else { return }
+                    let currentDryRun = viewModel.dispatchDryRun
                     if let handler = onDispatchPrompt {
-                        handler(text, viewModel.selectedMode, targets) { ok in
+                        handler(text, viewModel.selectedMode, targets, currentDryRun) { ok in
                             if ok {
                                 viewModel.promptText = ""
+                            }
+                            if !currentDryRun {
+                                viewModel.dispatchDryRun = true
                             }
                         }
                     }
@@ -805,13 +1055,17 @@ struct DeckRootView: View {
                     HStack(spacing: 4) {
                         Image(systemName: "paperplane.fill")
                             .font(.system(size: 10.5))
-                        Text("分散送信")
+                        Text(isLive ? "実送信" : "分散送信")
                             .font(.system(size: 11, weight: .semibold))
                     }
                     .foregroundColor(.white)
                     .padding(.horizontal, 10)
                     .padding(.vertical, 7)
-                    .background(targets.isEmpty ? Color.gray.opacity(0.4) : Color(red: 0.25, green: 0.52, blue: 0.96))
+                    .background(
+                        targets.isEmpty
+                            ? Color.gray.opacity(0.4)
+                            : (isLive ? Color(red: 0.82, green: 0.30, blue: 0.25) : Color(red: 0.25, green: 0.52, blue: 0.96))
+                    )
                     .clipShape(RoundedRectangle(cornerRadius: 8))
                 }
                 .buttonStyle(.plain)

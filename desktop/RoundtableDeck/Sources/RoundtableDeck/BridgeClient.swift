@@ -5,6 +5,8 @@ struct BridgeDispatchPayload: Codable, Sendable {
     let mode: String
     let prompt: String
     let providers: [String]
+    var dryRun: Bool = true
+    var idempotencyKey: String? = nil
 }
 
 struct BridgeDispatchResult: Codable, Sendable {
@@ -40,7 +42,7 @@ struct BridgeHandoffPayload: Codable, Sendable {
 struct BridgeCreateTopicPayload: Codable, Sendable {
     let slug: String
     let title: String
-    let repos: [String]
+    let repos: [RepoSpecItem]
     let providers: [String]
 }
 
@@ -128,6 +130,22 @@ final class BridgeClient: Sendable {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
             return try JSONDecoder().decode(DeckState.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    func fetchTopicDetail(slug: String) async -> TopicDetailResponse? {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/topic-detail"), resolvingAgainstBaseURL: false)
+        comps?.queryItems = [URLQueryItem(name: "slug", value: slug)]
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        applyHeaders(&req)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try JSONDecoder().decode(TopicDetailResponse.self, from: data)
         } catch {
             return nil
         }
