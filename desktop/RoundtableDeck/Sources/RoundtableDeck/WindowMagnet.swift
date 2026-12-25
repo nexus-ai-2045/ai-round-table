@@ -37,18 +37,34 @@ enum ChromeProfileDiscovery {
 
 enum MagnetOutcome: Equatable, Sendable {
     case snapped(appName: String, frame: CGRect)
-    case activatedOnly(appName: String, reason: String)
+    case chatOpenRequested(appName: String, target: String)
+    case manualGuideRequired(appName: String, reason: String)
     case appNotRunning(appName: String)
 
     var statusMessage: String {
         switch self {
         case .snapped(let app, _):
-            return "🧲 \(app) を右側タブ領域へスナップ"
-        case .activatedOnly(let app, let reason):
-            return "\(app) を前面化（\(reason)）"
+            return "\(app) を右側領域へスナップ"
+        case .chatOpenRequested(let app, let target):
+            return "\(app) でスレッド \(String(target.prefix(8))) を開くよう要求"
+        case .manualGuideRequired(let app, let reason):
+            return "\(app): 手動確認が必要（\(reason)）"
         case .appNotRunning(let app):
             return "\(app) は未起動です"
         }
+    }
+}
+
+enum ThreadRefValidator {
+    static func canonicalUUID(_ raw: String?) -> String? {
+        guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              raw.range(
+                  of: "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$",
+                  options: .regularExpression
+              ) != nil else {
+            return nil
+        }
+        return raw.lowercased()
     }
 }
 
@@ -95,7 +111,7 @@ final class WindowMagnetController {
     func snapChromeProfileToRight(profileDirectory: String, panelWindow: NSWindow?) -> MagnetOutcome {
         let validProfile = profileDirectory.range(of: "^(Default|Profile [0-9]+|Guest Profile)$", options: .regularExpression) != nil
         guard validProfile else {
-            return .activatedOnly(appName: "Google Chrome", reason: "不正なプロファイル名")
+            return .manualGuideRequired(appName: "Google Chrome", reason: "不正なプロファイル名")
         }
         let chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
         if FileManager.default.isExecutableFile(atPath: chromePath) {
@@ -105,6 +121,61 @@ final class WindowMagnetController {
             try? proc.run()
         }
         return snapToRight(appName: "Google Chrome", panelWindow: panelWindow)
+    }
+
+    func openAndSnapSeat(
+        _ thread: SeatThread,
+        topicRepos: [String],
+        topicTitle: String,
+        panelWindow: NSWindow?
+    ) -> MagnetOutcome {
+        if let uuid = ThreadRefValidator.canonicalUUID(thread.threadRef) {
+            if thread.provider == .codex, let url = URL(string: "codex://threads/\(uuid)") {
+                NSWorkspace.shared.open(url)
+                let snap = snapToRight(
+                    appName: thread.provider.macAppName,
+                    panelWindow: panelWindow,
+                    preferredTitleHints: [],
+                    activateTarget: false
+                )
+                if case .snapped = snap {
+                    return .chatOpenRequested(appName: "Codex", target: uuid)
+                }
+                return .chatOpenRequested(appName: "Codex", target: uuid)
+            }
+            if thread.provider == .claude, let claudeBin = resolveClaudeCLI() {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: claudeBin)
+                proc.arguments = ["--desktop", "--resume", uuid]
+                try? proc.run()
+                return .chatOpenRequested(appName: "Claude", target: uuid)
+            }
+        }
+
+        var hints: [String] = []
+        if let h = thread.windowHint, !h.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            hints.append(h)
+        }
+        if !thread.repoName.isEmpty { hints.append(thread.repoName) }
+        hints.append(contentsOf: topicRepos)
+        if !topicTitle.isEmpty { hints.append(topicTitle) }
+
+        return snapToRight(
+            appName: thread.provider.macAppName,
+            panelWindow: panelWindow,
+            preferredTitleHints: hints,
+            activateTarget: true
+        )
+    }
+
+    private func resolveClaudeCLI() -> String? {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let candidates = [
+            "\(home)/.local/bin/claude",
+            "/opt/homebrew/bin/claude",
+            "/usr/local/bin/claude"
+        ]
+        return candidates.first { FileManager.default.isExecutableFile(atPath: $0) }
     }
 
     func snapToRight(
@@ -127,11 +198,11 @@ final class WindowMagnetController {
         }
 
         guard AXIsProcessTrusted() else {
-            return .activatedOnly(appName: appName, reason: "アクセシビリティ権限未許可")
+            return .manualGuideRequired(appName: appName, reason: "アクセシビリティ権限未許可")
         }
 
         guard let screen = panelWindow?.screen ?? NSScreen.main else {
-            return .activatedOnly(appName: appName, reason: "画面取得不可")
+            return .manualGuideRequired(appName: appName, reason: "画面取得不可")
         }
 
         let panelWidth = panelWindow?.frame.width ?? 680
@@ -149,7 +220,9 @@ final class WindowMagnetController {
             : []
         )
 
-        let hints = preferredTitleHints.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty }
+        let hints = preferredTitleHints
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
+            .filter { !$0.isEmpty }
         var windowElement: AXUIElement?
 
         if !hints.isEmpty {
@@ -159,12 +232,15 @@ final class WindowMagnetController {
                       let title = (titleRef as? String)?.lowercased() else { return false }
                 return hints.contains { title.contains($0) }
             }
-        }
-
-        if windowElement == nil {
+            if windowElement == nil {
+                // 誤った別ウィンドウを勝手に移動して「スナップ成功」と誤報しない
+                return .manualGuideRequired(appName: appName, reason: "一致するウィンドウ未検出（手動で該当チャットを選択）")
+            }
+        } else {
             var focusedWindowRef: CFTypeRef?
             if AXUIElementCopyAttributeValue(appElement, kAXFocusedWindowAttribute as CFString, &focusedWindowRef) == .success,
-               let ref = focusedWindowRef {
+               let ref = focusedWindowRef,
+               CFGetTypeID(ref) == AXUIElementGetTypeID() {
                 windowElement = (ref as! AXUIElement)
             } else {
                 windowElement = allWindows.first
@@ -172,18 +248,18 @@ final class WindowMagnetController {
         }
 
         guard let targetWindow = windowElement else {
-            return .activatedOnly(appName: appName, reason: "対象ウィンドウなし")
+            return .manualGuideRequired(appName: appName, reason: "対象ウィンドウなし")
         }
 
-        // 最小化されていれば復元し、選んだウィンドウを最前面へ持ち上げる
-        var minRef: CFTypeRef?
-        if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minRef) == .success,
-           let isMin = minRef as? Bool, isMin {
-            AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+        if activateTarget {
+            var minRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, &minRef) == .success,
+               let isMin = minRef as? Bool, isMin {
+                AXUIElementSetAttributeValue(targetWindow, kAXMinimizedAttribute as CFString, kCFBooleanFalse)
+            }
+            AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
         }
-        AXUIElementPerformAction(targetWindow, kAXRaiseAction as CFString)
 
-        // フルスクリーン（緑ボタン最大化）中は位置/サイズ変更が無視されるため、先に解除する
         let fullScreenAttr = "AXFullScreen" as CFString
         var fsValue: CFTypeRef?
         if AXUIElementCopyAttributeValue(targetWindow, fullScreenAttr, &fsValue) == .success,
@@ -207,18 +283,18 @@ final class WindowMagnetController {
            let sizeValue = AXValueCreate(.cgSize, &size) {
             AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, posValue)
             AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sizeValue)
-            // Hummingbird 教訓: 実際に移動できたか AXPosition を読み戻して確認する
             var actualRef: CFTypeRef?
             var actualPos = CGPoint.zero
             if AXUIElementCopyAttributeValue(targetWindow, kAXPositionAttribute as CFString, &actualRef) == .success,
                let aRef = actualRef,
+               CFGetTypeID(aRef) == AXValueGetTypeID(),
                AXValueGetValue(aRef as! AXValue, .cgPoint, &actualPos),
                abs(actualPos.x - axRect.origin.x) > 80 {
-                return .activatedOnly(appName: appName, reason: "座標未反映(x=\(Int(actualPos.x)))")
+                return .manualGuideRequired(appName: appName, reason: "座標未反映(x=\(Int(actualPos.x)))")
             }
             return .snapped(appName: appName, frame: axRect)
         }
 
-        return .activatedOnly(appName: appName, reason: "座標設定失敗")
+        return .manualGuideRequired(appName: appName, reason: "座標設定失敗")
     }
 }

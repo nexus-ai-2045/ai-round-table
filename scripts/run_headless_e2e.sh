@@ -5,6 +5,8 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 TMP_ROOT="$(mktemp -d /tmp/roundtable-e2e-XXXXXX)"
 PORT="${ROUNDTABLE_E2E_PORT:-18765}"
+ROUNDTABLE_DECK_TOKEN="${ROUNDTABLE_DECK_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+export ROUNDTABLE_DECK_TOKEN
 BRIDGE_PID=""
 
 cleanup() {
@@ -51,10 +53,15 @@ swift build
 .build/debug/RoundtableDeck --self-test
 .build/debug/RoundtableDeck --bridge-e2e --bridge "http://127.0.0.1:${PORT}"
 
-# 4. SSOT 側へ neku_mode 役割パケット・Spec v1・learning_notes・handoff が永続化されたことを検証
-python3 - "$TMP_ROOT/minutes/e2e-topic" <<'PY'
-import json, pathlib, sys
-tdir = pathlib.Path(sys.argv[1])
+# 4. SSOT 側へ neku_mode 役割パケット・Spec v1・learning_notes・handoff が永続化され、
+#    無認証要求の拒否・台帳整合 (Journal.load)・新規 API (discover/bind/collect) が機能することを検証
+cd "$SCRIPT_DIR"
+PYTHONPATH="$SCRIPT_DIR" python3 - "$TMP_ROOT" "$PORT" "$ROUNDTABLE_DECK_TOKEN" <<'PY'
+import json, pathlib, sys, urllib.error, urllib.request
+root = pathlib.Path(sys.argv[1])
+port = sys.argv[2]
+token = sys.argv[3]
+tdir = root / "minutes" / "e2e-topic"
 queue = json.loads((tdir / "scratch" / "deck_dispatch_queue.json").read_text(encoding="utf-8"))
 assert len(queue) == 1
 item = queue[0]
@@ -73,6 +80,48 @@ actions = [a["action"] for a in journal.get("human_actions", [])]
 assert "workspace.adopt" in actions
 assert "workspace.learn" in actions
 assert "workspace.handoff_impl" in actions
+
+# 無認証 POST は 401 で拒否されること
+unauth = urllib.request.Request(
+    f"http://127.0.0.1:{port}/api/collect",
+    data=json.dumps({"topicSlug": "e2e-topic"}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+try:
+    urllib.request.urlopen(unauth, timeout=2)
+    raise AssertionError("expected 401 without token")
+except urllib.error.HTTPError as exc:
+    assert exc.code == 401, f"expected 401, got {exc.code}"
+
+# 認証付き discover / bind-seat / collect
+def api_call(method, path, body=None):
+    headers = {"X-Roundtable-Token": token}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, headers=headers, method=method)
+    with urllib.request.urlopen(req, timeout=3) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+disc = api_call("GET", "/api/discover-sessions?limit=5")
+assert disc["ok"] is True and isinstance(disc["sessions"], list)
+bound = api_call("POST", "/api/bind-seat", {
+    "topicSlug": "e2e-created-topic",
+    "provider": "codex",
+    "threadRef": "11111111-2222-3333-4444-555555555555",
+    "windowHint": "e2e",
+})
+assert bound["ok"] is True
+coll = api_call("POST", "/api/collect", {"topicSlug": "e2e-created-topic"})
+assert coll["ok"] is True
+
+# E2E 新規話題は git root として commit 済みなので Journal.load で LedgerDirtyError が起きないこと
+from roundtable.journal import Journal
+from roundtable.paths import ensure_topic
+j = Journal.load(ensure_topic(root, "e2e-created-topic"))
+assert j.data["round"] >= 1
 print("E2E_SSOT_VERIFIED:", item["topic_slug"], "actions=", actions, "receipts=", len(item["receipts"]))
 PY
 

@@ -69,9 +69,29 @@ func executeSelfTests() -> Int32 {
         return 1
     }
 
-    let gate = DeckState.fixture("decision_gate")
-    guard gate.activeSession?.gateReason != nil, gate.sessions.count == 3 else {
-        fputs("SELF_TEST_FAIL: decision_gate fixture mismatch\n", stderr)
+    let gate = DeckState.fixture("delivery_gate")
+    guard gate.activeSession?.deliveryGateReason != nil, gate.sessions.count == 3 else {
+        fputs("SELF_TEST_FAIL: delivery_gate fixture mismatch\n", stderr)
+        return 1
+    }
+
+    let adopt = DeckState.fixture("adopt_ready")
+    guard adopt.activeSession?.deliveryGateReason == nil, adopt.activeSession?.adoptGateReady == true else {
+        fputs("SELF_TEST_FAIL: adopt_ready fixture mismatch\n", stderr)
+        return 1
+    }
+
+    guard let nullUsage = try? JSONDecoder().decode(
+        ProviderUsage.self,
+        from: Data(#"{"id":"u-x","provider":"claude","usedPercent":null,"remainingLabel":"未取得","resetAtLabel":"--","metricKind":"unknown"}"#.utf8)
+    ), nullUsage.usedPercent == nil else {
+        fputs("SELF_TEST_FAIL: ProviderUsage null decoding mismatch\n", stderr)
+        return 1
+    }
+
+    guard ThreadRefValidator.canonicalUUID("AAAAAAAA-1111-2222-3333-444444444444") == "aaaaaaaa-1111-2222-3333-444444444444",
+          ThreadRefValidator.canonicalUUID("../bad") == nil else {
+        fputs("SELF_TEST_FAIL: ThreadRefValidator mismatch\n", stderr)
         return 1
     }
 
@@ -80,7 +100,7 @@ func executeSelfTests() -> Int32 {
         return 1
     }
 
-    print("SELF_TEST_PASSED: 4/4 checks ok (wide=\(Int(leftWide.width))px, rightX=\(Int(right.origin.x))px)")
+    print("SELF_TEST_PASSED: 6/6 checks ok (wide=\(Int(leftWide.width))px, rightX=\(Int(right.origin.x))px)")
     return 0
 }
 
@@ -202,16 +222,13 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         self.activeViewModel = viewModel
         let rootView = DeckRootView(
             viewModel: viewModel,
-            onSnapProvider: { [weak self] provider in
+            onSnapThread: { [weak self] thread in
                 guard let self else { return }
-                let seatHints = (viewModel.state.activeSession?.threads ?? [])
-                    .filter { $0.provider == provider }
-                    .compactMap { $0.windowHint ?? $0.repoName }
-                let hints = seatHints + (viewModel.state.activeSession?.repos ?? []) + [viewModel.state.activeSession?.title ?? ""]
-                let outcome = self.magnet.snapToRight(
-                    appName: provider.macAppName,
-                    panelWindow: self.window,
-                    preferredTitleHints: hints
+                let outcome = self.magnet.openAndSnapSeat(
+                    thread,
+                    topicRepos: viewModel.state.activeSession?.repos ?? [],
+                    topicTitle: viewModel.state.activeSession?.title ?? "",
+                    panelWindow: self.window
                 )
                 viewModel.state.magnetStatusText = outcome.statusMessage
                 print("[WindowMagnet] \(outcome.statusMessage)")
@@ -226,14 +243,21 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 guard let self, let win = self.window else { return }
                 self.magnet.dockLeft(window: win, widthMode: mode)
             },
-            onDispatchPrompt: { [weak self] prompt, mode in
-                guard let self else { return }
-                let seatProviders = Array(Set((viewModel.state.activeSession?.threads ?? []).map { $0.provider.rawValue })).sorted()
-                let targets = seatProviders.isEmpty ? ["antigravity", "claude", "codex", "grok"] : seatProviders
+            onDispatchPrompt: { [weak self] prompt, mode, selectedTargets, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                let targets = selectedTargets.filter { $0 != "chrome" }
+                guard !targets.isEmpty else {
+                    viewModel.state.magnetStatusText = "送信対象の AI 席がありません（空送信を中止）"
+                    completion(false)
+                    return
+                }
                 Task { @MainActor in
                     let res = await self.bridge.dispatch(
                         BridgeDispatchPayload(
-                            topicSlug: viewModel.state.activeSession?.slug ?? "default",
+                            topicSlug: viewModel.state.activeSession?.slug ?? "",
                             mode: mode.rawValue,
                             prompt: prompt,
                             providers: targets
@@ -244,6 +268,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         viewModel.state = live
                         viewModel.state.magnetStatusText = res.message
                     }
+                    completion(res.ok)
                     print("[Bridge] dispatch ok=\(res.ok) msg=\(res.message)")
                 }
             },
@@ -266,20 +291,27 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onAdoptSpec: { [weak self] specText, reason in
                 guard let self else { return }
                 Task { @MainActor in
-                    let slug = viewModel.state.activeSession?.slug ?? "default"
+                    let slug = viewModel.state.activeSession?.slug ?? ""
                     let ok = await self.bridge.postSimple(
                         path: "api/adopt",
                         payload: BridgeAdoptPayload(topicSlug: slug, text: specText, reason: reason, rejectedAlternatives: [], constraints: [])
                     )
                     viewModel.state.magnetStatusText = ok ? "Spec を採用確定しました" : "採用保存失敗（ブリッジ未接続）"
+                    if ok, let live = await self.bridge.fetchState(), !live.sessions.isEmpty {
+                        viewModel.state = live
+                        viewModel.state.magnetStatusText = "Spec を採用確定しました"
+                    }
                 }
             },
-            onRelayRound: { [weak self] focusPrompt in
+            onRelayRound: { [weak self] focusPrompt, selectedTargets in
                 guard let self else { return }
-                let seatProviders = Array(Set((viewModel.state.activeSession?.threads ?? []).map { $0.provider.rawValue })).sorted()
-                let targets = seatProviders.isEmpty ? ["claude", "codex", "grok"] : seatProviders
+                let targets = selectedTargets.filter { $0 != "chrome" }
+                guard !targets.isEmpty else {
+                    viewModel.state.magnetStatusText = "引用リレー対象の AI 席がありません"
+                    return
+                }
                 Task { @MainActor in
-                    let slug = viewModel.state.activeSession?.slug ?? "default"
+                    let slug = viewModel.state.activeSession?.slug ?? ""
                     let quotes = (viewModel.state.activeSession?.threads ?? []).prefix(3).map {
                         ["provider": $0.provider.rawValue, "summary": $0.summary]
                     }
@@ -288,6 +320,54 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         payload: BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: targets, quotedOpinions: quotes)
                     )
                     viewModel.state.magnetStatusText = ok ? "次ラウンド引用リレーを準備しました" : "引用リレー失敗（ブリッジ未接続）"
+                }
+            },
+            onCollectResponses: { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    let slug = viewModel.state.activeSession?.slug ?? ""
+                    let ok = await self.bridge.postSimple(
+                        path: "api/collect",
+                        payload: BridgeCollectPayload(topicSlug: slug)
+                    )
+                    if ok, let live = await self.bridge.fetchState(), !live.sessions.isEmpty {
+                        viewModel.state = live
+                        viewModel.state.magnetStatusText = "各席の最新回答を収集しました"
+                    } else {
+                        viewModel.state.magnetStatusText = ok ? "回答収集完了" : "回答収集失敗（ブリッジ確認）"
+                    }
+                }
+            },
+            onDiscoverSessions: { [weak self] in
+                guard let self else { return }
+                Task { @MainActor in
+                    let repo = viewModel.state.activeSession?.repos.first
+                    let found = await self.bridge.discoverSessions(repo: repo)
+                    viewModel.discoveredSessions = found
+                    viewModel.state.magnetStatusText = "ローカルセッション \(found.count)件を検出"
+                }
+            },
+            onBindSession: { [weak self] thread, candidate in
+                guard let self else { return }
+                Task { @MainActor in
+                    let slug = viewModel.state.activeSession?.slug ?? ""
+                    let ok = await self.bridge.postSimple(
+                        path: "api/bind-seat",
+                        payload: BridgeBindSeatPayload(
+                            topicSlug: slug,
+                            seatId: thread.id,
+                            provider: thread.provider.rawValue,
+                            threadRef: candidate.threadRef,
+                            windowHint: candidate.repoName.isEmpty ? nil : candidate.repoName,
+                            title: candidate.title
+                        )
+                    )
+                    if ok, let live = await self.bridge.fetchState(), !live.sessions.isEmpty {
+                        viewModel.state = live
+                        viewModel.state.magnetStatusText = "\(thread.provider.displayName) 席を紐付けました"
+                    } else {
+                        viewModel.state.magnetStatusText = "席紐付けに失敗しました"
+                    }
                 }
             }
         )

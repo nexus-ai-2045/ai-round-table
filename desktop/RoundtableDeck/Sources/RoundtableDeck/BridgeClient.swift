@@ -51,6 +51,24 @@ struct BridgeRelayRoundPayload: Codable, Sendable {
     let quotedOpinions: [[String: String]]
 }
 
+struct BridgeBindSeatPayload: Codable, Sendable {
+    let topicSlug: String
+    let seatId: String?
+    let provider: String
+    let threadRef: String
+    let windowHint: String?
+    let title: String?
+}
+
+struct BridgeCollectPayload: Codable, Sendable {
+    let topicSlug: String
+}
+
+struct BridgeDiscoverResponse: Codable, Sendable {
+    let ok: Bool
+    let sessions: [DiscoveredSession]
+}
+
 struct BridgeSimpleResult: Codable, Sendable {
     let ok: Bool
 }
@@ -69,15 +87,39 @@ struct BridgeAdaptersResponse: Codable, Sendable {
 
 final class BridgeClient: Sendable {
     let baseURL: URL
+    let authToken: String?
 
-    init(baseURLString: String = "http://127.0.0.1:8765") {
+    init(
+        baseURLString: String = "http://127.0.0.1:8765",
+        authToken: String? = ProcessInfo.processInfo.environment["ROUNDTABLE_DECK_TOKEN"]
+    ) {
         self.baseURL = URL(string: baseURLString) ?? URL(string: "http://127.0.0.1:8765")!
+        let trimmed = authToken?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        self.authToken = trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func applyHeaders(_ req: inout URLRequest, isJSONPost: Bool = false) {
+        if let token = authToken {
+            req.setValue(token, forHTTPHeaderField: "X-Roundtable-Token")
+        }
+        if isJSONPost {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+    }
+
+    private func decodeErrorMessage(data: Data, fallback: String) -> String {
+        if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           let msg = obj["message"] as? String, !msg.isEmpty {
+            return msg
+        }
+        return fallback
     }
 
     func fetchState() async -> DeckState? {
         let url = baseURL.appendingPathComponent("api/state")
         var req = URLRequest(url: url)
         req.timeoutInterval = 2.0
+        applyHeaders(&req)
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
@@ -91,6 +133,7 @@ final class BridgeClient: Sendable {
         let url = baseURL.appendingPathComponent("api/adapters")
         var req = URLRequest(url: url)
         req.timeoutInterval = 2.0
+        applyHeaders(&req)
         do {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
@@ -100,17 +143,38 @@ final class BridgeClient: Sendable {
         }
     }
 
+    func discoverSessions(repo: String? = nil) async -> [DiscoveredSession] {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/discover-sessions"), resolvingAgainstBaseURL: false)
+        var items = [URLQueryItem(name: "limit", value: "25")]
+        if let repo = repo, !repo.isEmpty {
+            items.append(URLQueryItem(name: "repo", value: repo))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return [] }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        applyHeaders(&req)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return [] }
+            let decoded = try JSONDecoder().decode(BridgeDiscoverResponse.self, from: data)
+            return decoded.sessions
+        } catch {
+            return []
+        }
+    }
+
     func dispatch(_ payload: BridgeDispatchPayload) async -> BridgeDispatchResult {
         let url = baseURL.appendingPathComponent("api/dispatch")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
         do {
             req.httpBody = try JSONEncoder().encode(payload)
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
-                return BridgeDispatchResult(ok: false, message: "ブリッジ応答エラー")
+                return BridgeDispatchResult(ok: false, message: decodeErrorMessage(data: data, fallback: "ブリッジ応答エラー"))
             }
             return try JSONDecoder().decode(BridgeDispatchResult.self, from: data)
         } catch {
@@ -122,8 +186,8 @@ final class BridgeClient: Sendable {
         let url = baseURL.appendingPathComponent(path)
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
         do {
             req.httpBody = try JSONEncoder().encode(payload)
             let (data, resp) = try await URLSession.shared.data(for: req)

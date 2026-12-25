@@ -4,6 +4,8 @@ set -euo pipefail
 # Roundtable Deck 統合ランチャー（Python 常駐ブリッジ + Swift マグネットパネル）
 ROOT_DIR="${1:-}"
 PORT="${ROUNDTABLE_DECK_PORT:-8765}"
+ROUNDTABLE_DECK_TOKEN="${ROUNDTABLE_DECK_TOKEN:-$(python3 -c 'import secrets; print(secrets.token_urlsafe(24))')}"
+export ROUNDTABLE_DECK_TOKEN
 SCRIPT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 
 BRIDGE_PID=""
