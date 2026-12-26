@@ -5,6 +5,11 @@ import ael.ref
 ael.Component("package") {
     title = "版番号"
     statement = "パッケージの版番号だけを持つ。"
+    forbids = [
+        ael.Forbid(ref.component("transport")) { reason = "どの部品からも読まれるので、ここを通ると禁止した依存をすり抜ける。" }
+        ael.Forbid(ref.component("app")) { reason = "どの部品からも読まれるので、ここを通ると禁止した依存をすり抜ける。" }
+        ael.Forbid(ref.component("memory")) { reason = "どの部品からも読まれるので、ここを通ると禁止した依存をすり抜ける。" }
+    ]
 }
 impl.Bind(ref.component("package")) { owns = [impl.glob("roundtable/__init__.py")] }
 
@@ -43,7 +48,11 @@ ael.Component("transport") {
 impl.Bind(ref.component("transport")) {
     owns = [
         impl.glob("roundtable/claude_socket.py")
-        impl.glob("roundtable/relay*.py")
+        impl.glob("roundtable/relay.py")
+        impl.glob("roundtable/relay_codex.py")
+        impl.glob("roundtable/relay_grok.py")
+        impl.glob("roundtable/relay_process.py")
+        impl.glob("roundtable/relay_tier3.py")
         impl.glob("roundtable/seat_adapters.py")
     ]
 }

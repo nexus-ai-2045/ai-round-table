@@ -4,8 +4,8 @@ import ael.ref
 
 ael.Invariant("send_at_most_once") {
     category = "safety"
-    title = "同じ依頼は一度しか送らない"
-    statement = "送る前に台帳へ予約を書き、予約のある依頼は、結果が不明でも途中で落ちた後でも送り直さない。"
+    title = "予約した依頼は一度しか送らない"
+    statement = "送る前に依頼の番号で台帳へ予約を書き、予約のある番号は、結果が不明でも途中で落ちた後でも送り直さない。"
     scope = [ref.component("app")]
 }
 impl.Bind(ref.invariant("send_at_most_once")) {
@@ -15,12 +15,13 @@ impl.Bind(ref.invariant("send_at_most_once")) {
         impl.symbol("test_socket_handoff::test_uncertain_send_can_collect_but_never_resend", purpose="Claude 席でも、不明な依頼は回収だけできる。")
         impl.symbol("test_followup::test_claim_is_durable_and_never_repeats", purpose="追加の連絡も、予約は一度しか取れない。")
     ]
+    unverified = [impl.Gap { reason = "Deck は送信のたびに新しい番号を付ける。同じ内容を続けて2回送ると、idempotencyKey が同じでない限り、別の依頼として2回届く。" }]
 }
 
 ael.Invariant("no_fallback_when_unknown") {
     category = "safety"
     title = "届いたか不明なら別の経路で送らない"
-    statement = "手貼りなど別の経路へ切り替えるのは、送っていないと確かめられた時だけにする。"
+    statement = "送信の部品が「届いたか不明」と返したら、手貼りなど別の経路へ切り替えずに止まる。"
     scope = [ref.component("transport")]
 }
 impl.Bind(ref.invariant("no_fallback_when_unknown")) {
@@ -28,12 +29,13 @@ impl.Bind(ref.invariant("no_fallback_when_unknown")) {
         impl.symbol("test_v02_relay::test_delivery_unknown_never_falls_back_to_tier3", purpose="不明なまま、手貼りの経路を呼ばない。")
         impl.symbol("test_roundtable_os_and_adapters::test_adapter_safe_fallback_and_no_retry_on_delivery_unknown", purpose="未送信なら手貼りへ移り、不明ならそこで止まる。")
     ]
+    unverified = [impl.Gap { reason = "既知の穴: Grok の部品は、依頼を渡した後の時間切れや異常終了を「未送信」と返すことがある。その時は手貼りへ切り替わり、二重に届く恐れがある。" }]
 }
 
 ael.Invariant("stop_on_outside_edit") {
     category = "safety"
     title = "台帳の外の書き換えで止まる"
-    statement = "議事録、依頼、台帳が台帳の外から書き換えられていたら、送信も統合もせずに止まる。"
+    statement = "議事録への統合、依頼の引き継ぎ、追加の連絡は、使うファイルが台帳の外から書き換えられていたら止まる。"
     scope = [ref.component("record"), ref.component("app")]
 }
 impl.Bind(ref.invariant("stop_on_outside_edit")) {
@@ -42,6 +44,7 @@ impl.Bind(ref.invariant("stop_on_outside_edit")) {
         impl.symbol("test_minutes::test_merge_fail_closed_on_tamper", purpose="議事録が書き換えられていたら統合しない。")
         impl.symbol("test_followup::test_tampered_message_blocks_claim", purpose="追加の連絡文が書き換えられていたら予約しない。")
     ]
+    unverified = [impl.Gap { reason = "既知の穴: Deck からの送信が調べるのは journal.json だけで、seats.json や minutes.md の書き換えでは止まらない。" }]
 }
 
 ael.Invariant("never_write_other_repository") {
