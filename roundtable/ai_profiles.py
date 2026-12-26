@@ -86,7 +86,7 @@ DEFAULT_AI_PROFILES: dict[str, AIProviderProfile] = {
     ),
     "grok": AIProviderProfile(
         provider="grok",
-        display_name="Grok",
+        display_name="Grok Bot",
         short_badge="高速調査",
         strengths=(
             "検索・最新動向リサーチの速さ",
@@ -95,7 +95,7 @@ DEFAULT_AI_PROFILES: dict[str, AIProviderProfile] = {
         ),
         preferred_roles=("research", "challenger", "ideate"),
         consensus_weight=0.95,
-        notes="新アイデア抽出と反論チェックの担当。ライブ送受信は今回対象外。",
+        notes="Claude 席とは独立した枠として扱う。新アイデア抽出と反論チェック担当。",
     ),
     "chatgpt": AIProviderProfile(
         provider="chatgpt",
@@ -121,6 +121,54 @@ DEFAULT_AI_PROFILES: dict[str, AIProviderProfile] = {
         preferred_roles=("implement", "ui_polish"),
         consensus_weight=0.95,
         notes="UI 磨き込みや差分調整の補助席。",
+    ),
+    "devin": AIProviderProfile(
+        provider="devin",
+        display_name="Devin",
+        short_badge="自律実装",
+        strengths=(
+            "長期タスクの自律実装・テスト・PR作成",
+            "別 worktree での並列コーディング委任",
+        ),
+        preferred_roles=("implement", "verify", "review"),
+        consensus_weight=1.05,
+        notes="隔離ブランチで仕様確定後の実装を任せる候補席。",
+    ),
+    "muse": AIProviderProfile(
+        provider="muse",
+        display_name="Muse",
+        short_badge="発想構成",
+        strengths=(
+            "構成案・ストーリー・UXアイデーション",
+            "複数案の比較整理と表現の磨き込み",
+        ),
+        preferred_roles=("ideate", "design", "ux_review"),
+        consensus_weight=0.95,
+        notes="企画・UX・表現整理の候補席。",
+    ),
+    "hermes": AIProviderProfile(
+        provider="hermes",
+        display_name="Hermes",
+        short_badge="高速連携",
+        strengths=(
+            "軽量なタスク中継・調査・補助実行",
+            "他席の結果整理と下調べの並列化",
+        ),
+        preferred_roles=("orchestrate", "research", "implement"),
+        consensus_weight=0.95,
+        notes="軽量連携・補助エージェントの候補席。",
+    ),
+    "q": AIProviderProfile(
+        provider="q",
+        display_name="Q",
+        short_badge="クラウドCLI",
+        strengths=(
+            "CLI・クラウド構成・テスト補助",
+            "差分レビューと自動化スクリプト作成",
+        ),
+        preferred_roles=("implement", "review", "research"),
+        consensus_weight=0.95,
+        notes="クラウド / CLI 系実装・レビューの候補席。",
     ),
 }
 

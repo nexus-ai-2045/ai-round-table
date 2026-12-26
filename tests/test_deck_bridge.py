@@ -621,3 +621,134 @@ def test_wave5_collect_extracts_multiline_signals_from_raw_excerpt(tmp_path: Pat
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wave7_profiles_tldr_handoff_prompt_and_impl_result(tmp_path: Path, monkeypatch) -> None:
+    from roundtable import ai_profiles, deck_bridge
+    from roundtable.filelock import LockTimeout
+    from roundtable.roundtable_os import adopt_spec, create_topic_workspace
+
+    # 1. 新プロバイダと Grok Bot 分離
+    profs = {p["provider"]: p for p in ai_profiles.list_profiles()}
+    assert profs["grok"]["displayName"] == "Grok Bot"
+    for extra in ("devin", "muse", "hermes", "q"):
+        assert extra in profs
+
+    # 2. collected_opinions に tldr と suggestedSpecDraft が投影される
+    root = tmp_path.resolve() / "w7-root"
+    create_topic_workspace(root, slug="w7-topic", title="Wave7 テスト", repos=["ai-round-table"], providers=["antigravity", "claude", "codex", "grok"])
+    collected_path = root / "minutes" / "w7-topic" / "scratch" / "collected_opinions.json"
+    collected_path.parent.mkdir(parents=True, exist_ok=True)
+    collected_path.write_text(
+        json.dumps({
+            "topicSlug": "w7-topic",
+            "collected": [
+                {
+                    "seatId": "rt/w7-topic/claude",
+                    "provider": "claude",
+                    "tldr": "Bearer 認証と台帳統一",
+                    "summary": "Bearer 認証と ledger.commit 統一を推奨します。",
+                    "keyPoints": ["Origin 拒否"],
+                },
+                {
+                    "seatId": "rt/w7-topic/codex",
+                    "provider": "codex",
+                    "tldr": "1クリック統合を採用",
+                    "summary": "全席の要点を1クリックで下書き化します。",
+                    "keyPoints": ["対象席を明示"],
+                },
+            ],
+            "differences": [],
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    state = deck_bridge.build_deck_state(root, active_slug="w7-topic")
+    sess = state["sessions"][0]
+    assert "Bearer 認証と台帳統一" in sess["suggestedSpecDraft"]
+    assert "1クリック統合を採用" in sess["suggestedSpecDraft"]
+    assert "claude" in sess["suggestedReasonDraft"] and "codex" in sess["suggestedReasonDraft"]
+    by_prov = {t["provider"]: t for t in sess["threads"]}
+    assert by_prov["claude"]["tldr"] == "Bearer 認証と台帳統一"
+
+    # 3. handoffPrompt 返却と impl-result 記録＋バリデーション
+    adopt_spec(root, "w7-topic", text="Wave7 仕様", reason="検証用")
+    token = "tok-w7"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/handoff-impl",
+            data=json.dumps({
+                "topicSlug": "w7-topic",
+                "targetRepo": "ai-round-table",
+                "worktreeBranch": "feat/w7-devin",
+                "provider": "devin",
+                "allowedScope": "roundtable/**",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            hbody = json.loads(resp.read().decode("utf-8"))
+        assert hbody["ok"] is True
+        assert "feat/w7-devin" in hbody["handoffPrompt"]
+        assert "devin" in hbody["handoffPrompt"]
+        hid = hbody["handoff"]["id"]
+
+        bad_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/impl-result",
+            data=json.dumps({"topicSlug": "w7-topic", "handoffId": hid, "summary": ""}).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        try:
+            urllib.request.urlopen(bad_req, timeout=3)
+            assert False, "expected 400 for empty summary"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 400
+
+        res_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/impl-result",
+            data=json.dumps({
+                "topicSlug": "w7-topic",
+                "handoffId": hid,
+                "summary": "Devin で実装完了",
+                "evidence": "pytest ok",
+                "commitSha": "deadbeef",
+            }).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(res_req, timeout=3) as resp:
+            rbody = json.loads(resp.read().decode("utf-8"))
+        assert rbody["ok"] is True
+        assert rbody["result"]["commit_sha"] == "deadbeef"
+
+        detail_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/topic-detail?slug=w7-topic",
+            headers=_auth_headers(token),
+        )
+        with urllib.request.urlopen(detail_req, timeout=3) as resp:
+            dbody = json.loads(resp.read().decode("utf-8"))
+        assert len(dbody["implResults"]) == 1
+        assert dbody["implResults"][0]["summary"] == "Devin で実装完了"
+
+        # 4. GET /api/state の LockTimeout -> 409
+        def _raise_lock(*_args, **_kwargs):
+            raise LockTimeout("busy")
+
+        monkeypatch.setattr(deck_bridge, "build_deck_state", _raise_lock)
+        state_req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/state",
+            headers=_auth_headers(token),
+        )
+        try:
+            urllib.request.urlopen(state_req, timeout=3)
+            assert False, "expected 409 on LockTimeout"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 409
+    finally:
+        server.shutdown()
+        server.server_close()

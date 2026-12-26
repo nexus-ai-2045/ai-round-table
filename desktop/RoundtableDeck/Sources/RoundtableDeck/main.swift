@@ -61,12 +61,47 @@ func executeSelfTests() -> Int32 {
         screenFrame: screen,
         visibleFrame: visible,
         panelWidth: leftWide.width,
+        panelOriginX: 12,
         gap: 6
     )
-    guard abs(right.origin.x - (leftWide.width + 6)) < 0.1,
+    guard abs(right.origin.x - (12 + leftWide.width + 6)) < 0.1,
           abs(right.origin.y - 35) < 0.1 else {
         fputs("SELF_TEST_FAIL: right magnet frame mismatch \(right)\n", stderr)
         return 1
+    }
+
+    guard AIProvider.grok.displayName == "Grok Bot",
+          AIProvider.devin.displayName == "Devin",
+          AIProvider.muse.displayName == "Muse",
+          AIProvider.hermes.displayName == "Hermes",
+          AIProvider.q.displayName == "Q" else {
+        fputs("SELF_TEST_FAIL: AIProvider Wave 7 labels mismatch\n", stderr)
+        return 1
+    }
+
+    let clampedRight = WindowMagnetLayout.computeRightWindowFrame(
+        screenFrame: screen,
+        visibleFrame: visible,
+        panelWidth: 700,
+        panelOriginX: 1400,
+        gap: 6
+    )
+    guard clampedRight.origin.x <= visible.maxX - 400 + 0.1,
+          clampedRight.maxX <= visible.maxX + 0.1 else {
+        fputs("SELF_TEST_FAIL: right magnet clamping mismatch \(clampedRight)\n", stderr)
+        return 1
+    }
+
+    MainActor.assumeIsolated {
+        let vm = DeckViewModel(state: DeckState.fixture("default"))
+        vm.implResultSummary = "draft"
+        vm.implResultEvidence = "ev"
+        vm.implResultCommit = "abc"
+        vm.handoffBranch = "feat/x"
+        vm.lastCopiedHandoffPrompt = "prompt"
+        vm.showImplReturnForm = true
+        vm.resetDraftsForTopicSwitch()
+        precondition(vm.implResultSummary.isEmpty && vm.implResultEvidence.isEmpty && vm.implResultCommit.isEmpty && vm.handoffBranch.isEmpty && vm.lastCopiedHandoffPrompt.isEmpty && !vm.showImplReturnForm)
     }
 
     let gate = DeckState.fixture("delivery_gate")
@@ -155,26 +190,40 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
                 memo: "E2E自動確認"
             )
         )
-        let handoffOK = await client.postSimple(
-            path: "api/handoff-impl",
-            payload: BridgeHandoffPayload(
+        let handoffRes = await client.postHandoffImpl(
+            BridgeHandoffPayload(
                 topicSlug: slug,
                 targetRepo: "ai-round-table",
                 worktreeBranch: "feat/e2e-worktree",
-                provider: "codex",
+                provider: "devin",
                 allowedScope: "roundtable/**",
                 acceptanceCriteria: ["pytest green", "ael check"]
             )
         )
-        let relayOK = await client.postSimple(
-            path: "api/relay-round",
-            payload: BridgeRelayRoundPayload(
+        let handoffOK = (handoffRes?.ok == true && !(handoffRes?.handoffPrompt ?? "").isEmpty)
+        var implResultOK = false
+        if let detail = await client.fetchTopicDetail(slug: slug),
+           let hid = detail.handoffs.first?.id {
+            implResultOK = await client.postSimple(
+                path: "api/impl-result",
+                payload: BridgeImplResultPayload(
+                    topicSlug: slug,
+                    handoffId: hid,
+                    summary: "E2E 実装結果返却",
+                    evidence: "headless e2e",
+                    commitSha: "e2e0001"
+                )
+            )
+        }
+        let relayRes = await client.postRelayRound(
+            BridgeRelayRoundPayload(
                 topicSlug: slug,
                 focusPrompt: "ClaudeとCodexの設計差分を1案に統合して",
                 providers: ["claude", "codex"],
                 quotedOpinions: [["provider": "claude", "summary": "外部Git正本を維持"]]
             )
         )
+        let relayOK = (relayRes?.ok == true && !(relayRes?.relay?.packets.isEmpty ?? true))
         let topicOK = await client.postSimple(
             path: "api/topics",
             payload: BridgeCreateTopicPayload(
@@ -184,8 +233,8 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
                 providers: ["antigravity", "claude", "codex"]
             )
         )
-        guard adoptOK && learnOK && handoffOK && relayOK && topicOK else {
-            fputs("BRIDGE_E2E_FAIL: adopt=\(adoptOK) learn=\(learnOK) handoff=\(handoffOK) relay=\(relayOK) topic=\(topicOK)\n", stderr)
+        guard adoptOK && learnOK && handoffOK && implResultOK && relayOK && topicOK else {
+            fputs("BRIDGE_E2E_FAIL: adopt=\(adoptOK) learn=\(learnOK) handoff=\(handoffOK) implResult=\(implResultOK) relay=\(relayOK) topic=\(topicOK)\n", stderr)
             sem.signal()
             return
         }
@@ -301,8 +350,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if merged.activeSession?.slug != oldSlug {
-            viewModel.topicDetail = nil
-            viewModel.memorySearchResults = nil
+            viewModel.resetDraftsForTopicSwitch()
         }
         viewModel.state = merged
     }
@@ -337,6 +385,12 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onToggleWidthMode: { [weak self] mode in
                 guard let self, let win = self.window else { return }
                 self.magnet.dockLeft(window: win, widthMode: mode)
+            },
+            onToggleRightSidebar: { [weak self] in
+                guard let self else { return }
+                let outcome = self.magnet.toggleRightAppSidebar(appName: viewModel.state.activeRightProvider.macAppName)
+                viewModel.state.magnetStatusText = outcome.statusMessage
+                print("[WindowMagnet] sidebar \(outcome.statusMessage)")
             },
             onDispatchPrompt: { [weak self] prompt, mode, selectedTargets, dryRun, completion in
                 guard let self else {
@@ -400,10 +454,18 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         path: "api/adopt",
                         payload: BridgeAdoptPayload(topicSlug: slug, text: specText, reason: reason, rejectedAlternatives: [], constraints: [])
                     )
-                    if ok, let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
-                        self.applyLiveState(live, to: viewModel, preferredSlug: slug)
+                    if ok {
+                        if let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
+                            self.applyLiveState(live, to: viewModel, preferredSlug: slug)
+                        }
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "Spec を採用確定しました（下の実装委任へ進めます）"
+                    } else {
+                        viewModel.state.magnetStatusText = "採用保存失敗（ブリッジまたは台帳を確認）"
                     }
-                    viewModel.state.magnetStatusText = ok ? "Spec を採用確定しました" : "採用保存失敗（ブリッジまたは台帳を確認）"
                 }
             },
             onRelayRound: { [weak self] focusPrompt, selectedTargets in
@@ -414,15 +476,27 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 let slug = viewModel.state.activeSession?.slug ?? ""
-                let quotes = (viewModel.state.activeSession?.threads ?? []).prefix(3).map {
-                    ["provider": $0.provider.rawValue, "summary": $0.summary]
-                }
+                let quotes = (viewModel.state.activeSession?.threads ?? [])
+                    .filter { $0.hasCollectedAnswer || !$0.summary.isEmpty }
+                    .prefix(4)
+                    .map { ["provider": $0.provider.rawValue, "summary": $0.tldr.isEmpty ? $0.summary : $0.tldr] }
                 Task { @MainActor in
-                    let ok = await self.bridge.postSimple(
-                        path: "api/relay-round",
-                        payload: BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: targets, quotedOpinions: quotes)
-                    )
-                    viewModel.state.magnetStatusText = ok ? "次ラウンド引用リレーを準備しました" : "引用リレー失敗（ブリッジまたは台帳を確認）"
+                    if let res = await self.bridge.postRelayRound(
+                        BridgeRelayRoundPayload(topicSlug: slug, focusPrompt: focusPrompt, providers: targets, quotedOpinions: quotes)
+                    ), res.ok {
+                        let combined = (res.relay?.packets ?? [])
+                            .map { $0.instruction }
+                            .joined(separator: "\n\n---\n\n")
+                        if !combined.isEmpty {
+                            let pb = NSPasteboard.general
+                            pb.clearContents()
+                            pb.setString(combined, forType: .string)
+                        }
+                        let targetLabel = targets.joined(separator: ", ")
+                        viewModel.state.magnetStatusText = "引用リレー作成＆コピー完了（対象: \(targetLabel)）"
+                    } else {
+                        viewModel.state.magnetStatusText = "引用リレー失敗（ブリッジまたは台帳を確認）"
+                    }
                 }
             },
             onCollectResponses: { [weak self] in
@@ -482,30 +556,83 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     viewModel.topicDetail = fetched
                 }
             },
-            onHandoffImpl: { [weak self] branch, scope in
-                guard let self else { return }
+            onHandoffImpl: { [weak self] provider, branch, scope, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
                 let slug = viewModel.state.activeSession?.slug ?? ""
                 let repo = viewModel.state.activeSession?.repos.first ?? slug
                 Task { @MainActor in
-                    let ok = await self.bridge.postSimple(
-                        path: "api/handoff-impl",
-                        payload: BridgeHandoffPayload(
+                    if let res = await self.bridge.postHandoffImpl(
+                        BridgeHandoffPayload(
                             topicSlug: slug,
                             targetRepo: repo,
                             worktreeBranch: branch,
-                            provider: "codex",
+                            provider: provider,
                             allowedScope: scope,
                             acceptanceCriteria: ["pytest", "formal_verify"]
                         )
+                    ), res.ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            if let prompt = res.handoffPrompt, !prompt.isEmpty {
+                                viewModel.lastCopiedHandoffPrompt = prompt
+                                let pb = NSPasteboard.general
+                                pb.clearContents()
+                                pb.setString(prompt, forType: .string)
+                            }
+                            viewModel.topicDetail = fetched
+                            if let latestHid = fetched?.handoffs.first?.id {
+                                viewModel.implResultHandoffId = latestHid
+                            }
+                            viewModel.state.magnetStatusText = "\(provider) 向け実装依頼を作成＆コピー: \(branch)"
+                            completion(true)
+                        } else {
+                            completion(false)
+                        }
+                    } else {
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
+                        }
+                        completion(false)
+                    }
+                }
+            },
+            onRecordImplResult: { [weak self] handoffId, summary, evidence, commitSha, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/impl-result",
+                        payload: BridgeImplResultPayload(
+                            topicSlug: slug,
+                            handoffId: handoffId,
+                            summary: summary,
+                            evidence: evidence,
+                            commitSha: commitSha
+                        )
                     )
                     if ok {
+                        if let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
+                            self.applyLiveState(live, to: viewModel, preferredSlug: slug)
+                        }
                         let fetched = await self.bridge.fetchTopicDetail(slug: slug)
                         if viewModel.state.activeSession?.slug == slug {
                             viewModel.topicDetail = fetched
+                            viewModel.state.magnetStatusText = "実装結果を円卓へ記録しました"
+                            completion(true)
+                        } else {
+                            completion(false)
                         }
-                        viewModel.state.magnetStatusText = "受渡しを記録: \(branch)"
                     } else {
-                        viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.state.magnetStatusText = "実装結果の記録に失敗（Handoff ID と要約を確認）"
+                        }
+                        completion(false)
                     }
                 }
             },
@@ -679,8 +806,18 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             if let live = await self.bridge.fetchState() {
                 if !live.sessions.isEmpty {
                     self.applyLiveState(live, to: viewModel)
+                    let activeSlug = viewModel.state.activeSession?.slug
                     let repo = viewModel.state.activeSession?.repos.first
                     viewModel.discoveredSessions = await self.bridge.discoverSessions(repo: repo)
+                    if let slug = activeSlug {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                            if viewModel.implResultHandoffId.isEmpty, let latestHid = fetched?.handoffs.first?.id {
+                                viewModel.implResultHandoffId = latestHid
+                            }
+                        }
+                    }
                 } else {
                     viewModel.state.bridgeConnected = true
                     viewModel.state.magnetStatusText = "SSOT接続済み（議題未作成のためプレビュー表示）"

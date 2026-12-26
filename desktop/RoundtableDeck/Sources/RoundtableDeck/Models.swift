@@ -6,6 +6,10 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
     case codex
     case cursor
     case grok
+    case devin
+    case muse
+    case hermes
+    case q
     case chrome
     case chatgpt
 
@@ -17,7 +21,11 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .claude: return "Claude"
         case .codex: return "Codex"
         case .cursor: return "Cursor"
-        case .grok: return "Grok"
+        case .grok: return "Grok Bot"
+        case .devin: return "Devin"
+        case .muse: return "Muse"
+        case .hermes: return "Hermes"
+        case .q: return "Q"
         case .chrome: return "Chrome"
         case .chatgpt: return "ChatGPT"
         }
@@ -29,7 +37,11 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .claude: return "Claude"
         case .codex: return "Codex"
         case .cursor: return "Cursor"
-        case .grok: return "Grok"
+        case .grok: return "Grok Bot"
+        case .devin: return "Devin"
+        case .muse: return "Muse"
+        case .hermes: return "Hermes"
+        case .q: return "Q"
         case .chrome: return "Chrome"
         case .chatgpt: return "ChatGPT"
         }
@@ -42,6 +54,10 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return "hurricane"
         case .cursor: return "cube.fill"
         case .grok: return "sparkles"
+        case .devin: return "hammer.fill"
+        case .muse: return "wand.and.stars"
+        case .hermes: return "bolt.horizontal.fill"
+        case .q: return "q.circle.fill"
         case .chrome: return "globe"
         case .chatgpt: return "bubble.left.and.bubble.right.fill"
         }
@@ -54,6 +70,10 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return "ChatGPT"
         case .cursor: return "Cursor"
         case .grok: return "Grok Bot"
+        case .devin: return "Devin"
+        case .muse: return "Muse"
+        case .hermes: return "Hermes"
+        case .q: return "Q"
         case .chrome: return "Google Chrome"
         case .chatgpt: return "ChatGPT"
         }
@@ -66,6 +86,10 @@ enum AIProvider: String, CaseIterable, Codable, Identifiable, Sendable {
         case .codex: return Color(red: 0.35, green: 0.85, blue: 0.68)
         case .cursor: return Color(red: 0.72, green: 0.62, blue: 1.0)
         case .grok: return Color(red: 0.95, green: 0.78, blue: 0.30)
+        case .devin: return Color(red: 0.25, green: 0.74, blue: 0.88)
+        case .muse: return Color(red: 0.88, green: 0.50, blue: 0.84)
+        case .hermes: return Color(red: 0.98, green: 0.66, blue: 0.32)
+        case .q: return Color(red: 0.52, green: 0.64, blue: 1.0)
         case .chrome: return Color(red: 0.45, green: 0.82, blue: 0.45)
         case .chatgpt: return Color(red: 0.25, green: 0.78, blue: 0.62)
         }
@@ -120,7 +144,20 @@ struct HandoffRecord: Identifiable, Codable, Sendable {
     let targetRepo: String
     let worktreeBranch: String
     let provider: String
+    var allowedScope: String? = nil
     let stale: Bool
+    let at: String
+}
+
+struct ImplResultRecord: Identifiable, Codable, Sendable {
+    let id: String
+    let handoffId: String
+    let implementedSpecVersion: String
+    let latestSpecVersion: String
+    let stale: Bool
+    let summary: String
+    let evidence: String
+    let commitSha: String
     let at: String
 }
 
@@ -275,6 +312,7 @@ struct TopicDetailResponse: Codable, Sendable {
     let latestSpecVersion: String?
     let latestSpecMarkdown: String
     let handoffs: [HandoffRecord]
+    var implResults: [ImplResultRecord]? = nil
     let learningCards: [LearningCardRecord]
     let staleCount: Int
     var memory: TopicMemoryBundle? = nil
@@ -318,6 +356,7 @@ struct SeatThread: Identifiable, Codable, Sendable {
     let status: SeatStatus
     let updatedAgo: String
     let isSubthread: Bool
+    var tldr: String = ""
     let summary: String
     var keyPoints: [String] = []
     var hasCollectedAnswer: Bool = false
@@ -326,7 +365,7 @@ struct SeatThread: Identifiable, Codable, Sendable {
     var threadRef: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, provider, role, title, repoName, status, updatedAgo, isSubthread, summary
+        case id, provider, role, title, repoName, status, updatedAgo, isSubthread, tldr, summary
         case keyPoints, hasCollectedAnswer, answerUpdatedAt, windowHint, threadRef
     }
 
@@ -339,6 +378,7 @@ struct SeatThread: Identifiable, Codable, Sendable {
         status: SeatStatus,
         updatedAgo: String,
         isSubthread: Bool,
+        tldr: String = "",
         summary: String,
         keyPoints: [String] = [],
         hasCollectedAnswer: Bool = false,
@@ -354,6 +394,7 @@ struct SeatThread: Identifiable, Codable, Sendable {
         self.status = status
         self.updatedAgo = updatedAgo
         self.isSubthread = isSubthread
+        self.tldr = tldr
         self.summary = summary
         self.keyPoints = keyPoints
         self.hasCollectedAnswer = hasCollectedAnswer
@@ -372,6 +413,7 @@ struct SeatThread: Identifiable, Codable, Sendable {
         self.status = try c.decodeIfPresent(SeatStatus.self, forKey: .status) ?? .idle
         self.updatedAgo = try c.decodeIfPresent(String.self, forKey: .updatedAgo) ?? ""
         self.isSubthread = try c.decodeIfPresent(Bool.self, forKey: .isSubthread) ?? false
+        self.tldr = try c.decodeIfPresent(String.self, forKey: .tldr) ?? ""
         self.summary = try c.decodeIfPresent(String.self, forKey: .summary) ?? ""
         self.keyPoints = try c.decodeIfPresent([String].self, forKey: .keyPoints) ?? []
         self.hasCollectedAnswer = try c.decodeIfPresent(Bool.self, forKey: .hasCollectedAnswer) ?? false
@@ -392,6 +434,8 @@ struct RoundtableSession: Identifiable, Codable, Sendable {
     var deliveryGateReason: String? = nil
     var adoptGateReady: Bool = false
     var adoptGateSummary: String? = nil
+    var suggestedSpecDraft: String = ""
+    var suggestedReasonDraft: String = ""
     var comparisonNotes: [String] = []
     var collectedCount: Int = 0
     var latestSpecVersion: String? = nil
@@ -400,6 +444,7 @@ struct RoundtableSession: Identifiable, Codable, Sendable {
     enum CodingKeys: String, CodingKey {
         case id, slug, title, repos, mode, phaseLabel, gateReason
         case deliveryGateReason, adoptGateReady, adoptGateSummary
+        case suggestedSpecDraft, suggestedReasonDraft
         case comparisonNotes, collectedCount, latestSpecVersion, threads
     }
 
@@ -414,6 +459,8 @@ struct RoundtableSession: Identifiable, Codable, Sendable {
         deliveryGateReason: String? = nil,
         adoptGateReady: Bool = false,
         adoptGateSummary: String? = nil,
+        suggestedSpecDraft: String = "",
+        suggestedReasonDraft: String = "",
         comparisonNotes: [String] = [],
         collectedCount: Int = 0,
         latestSpecVersion: String? = nil,
@@ -429,6 +476,8 @@ struct RoundtableSession: Identifiable, Codable, Sendable {
         self.deliveryGateReason = deliveryGateReason ?? gateReason
         self.adoptGateReady = adoptGateReady
         self.adoptGateSummary = adoptGateSummary
+        self.suggestedSpecDraft = suggestedSpecDraft
+        self.suggestedReasonDraft = suggestedReasonDraft
         self.comparisonNotes = comparisonNotes
         self.collectedCount = collectedCount
         self.latestSpecVersion = latestSpecVersion
@@ -449,6 +498,8 @@ struct RoundtableSession: Identifiable, Codable, Sendable {
         self.deliveryGateReason = explicitDelivery ?? legacyGate
         self.adoptGateReady = try c.decodeIfPresent(Bool.self, forKey: .adoptGateReady) ?? false
         self.adoptGateSummary = try c.decodeIfPresent(String.self, forKey: .adoptGateSummary)
+        self.suggestedSpecDraft = try c.decodeIfPresent(String.self, forKey: .suggestedSpecDraft) ?? ""
+        self.suggestedReasonDraft = try c.decodeIfPresent(String.self, forKey: .suggestedReasonDraft) ?? ""
         self.comparisonNotes = try c.decodeIfPresent([String].self, forKey: .comparisonNotes) ?? []
         self.collectedCount = try c.decodeIfPresent(Int.self, forKey: .collectedCount) ?? 0
         self.latestSpecVersion = try c.decodeIfPresent(String.self, forKey: .latestSpecVersion)
@@ -596,6 +647,7 @@ struct DeckState: Codable, Sendable {
                 status: .done,
                 updatedAgo: "R2",
                 isSubthread: false,
+                tldr: "複数リポ AEL を並列集約し、未構成と dirty を厳密分離する",
                 summary: "複数リポの .ael/ を並列検査し、未構成・失敗・dirty を厳格に区別して集約します。",
                 keyPoints: ["未構成リポが1件でもあれば overall は incomplete", "dirty 作業ツリーは passed_dirty で分離"],
                 hasCollectedAnswer: true,
@@ -610,6 +662,7 @@ struct DeckState: Codable, Sendable {
                 status: .done,
                 updatedAgo: "R2",
                 isSubthread: false,
+                tldr: "Bearer 認証＋Origin 拒否＋ledger.commit 統一を必須化する",
                 summary: "ローカル Bearer トークンと Origin 拒否を必須化し、全ての書き込みを ledger.commit 経由へ統一。",
                 keyPoints: ["text/plain POST と Origin 付き要求を 403/415 で拒否", "Journal.load で LedgerDirtyError を出さない"],
                 hasCollectedAnswer: true,
@@ -624,6 +677,7 @@ struct DeckState: Codable, Sendable {
                 status: name == "delivery_gate" ? .waitingHuman : .done,
                 updatedAgo: "R2",
                 isSubthread: false,
+                tldr: "重複タブ廃止と未取得残量の -- 表示へ統一する",
                 summary: "上部重複タブを廃止して席リストに集約し、未取得残量は 0% ではなく -- を表示します。",
                 keyPoints: ["codex://threads/<uuid> で該当チャットへ切替", "account/rateLimits/read を 60s TTL キャッシュ"],
                 hasCollectedAnswer: name != "delivery_gate",
@@ -666,6 +720,8 @@ struct DeckState: Codable, Sendable {
             deliveryGateReason: deliveryReason,
             adoptGateReady: isAdoptReady,
             adoptGateSummary: isAdoptReady ? "3席の回答を回収済み。差分を確認して Spec v3 を確定できます。" : nil,
+            suggestedSpecDraft: isAdoptReady ? "## 統合採用案 (roundtable-deck-v2)\n- [antigravity] 複数リポ AEL を並列集約し、未構成と dirty を厳密分離する\n- [claude] Bearer 認証＋Origin 拒否＋ledger.commit 統一を必須化する\n- [codex] 重複タブ廃止と未取得残量の -- 表示へ統一する" : "",
+            suggestedReasonDraft: isAdoptReady ? "antigravity, claude, codex の回答要点を統合採用" : "",
             comparisonNotes: comparisonNotes,
             collectedCount: isAdoptReady ? 3 : 2,
             latestSpecVersion: "v2",
@@ -731,8 +787,22 @@ struct DeckState: Codable, Sendable {
                     targetRepo: "ai-round-table",
                     worktreeBranch: "feat/deck-v1",
                     provider: "codex",
+                    allowedScope: "roundtable/**",
                     stale: true,
                     at: "2026-12-26T06:00:00Z"
+                )
+            ],
+            implResults: [
+                ImplResultRecord(
+                    id: "result-demo1",
+                    handoffId: "handoff-demo1",
+                    implementedSpecVersion: "v1",
+                    latestSpecVersion: "v2",
+                    stale: true,
+                    summary: "CSRF と ledger.commit 統合を反映",
+                    evidence: "pytest 71 passed",
+                    commitSha: "abc1234",
+                    at: "2026-12-26T06:30:00Z"
                 )
             ],
             learningCards: [
