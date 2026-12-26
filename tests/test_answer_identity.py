@@ -189,6 +189,8 @@ def test_request_delivered_to_an_idle_claude_seat_is_found(tmp_path):
 CLAUDE_MACHINE = [
     {"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "<task-notification>x</task-notification>"}},
     {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "task-notification"}, "prompt": "<task-notification>x"}},
+    {"type": "user", "message": {"content": "<ci-monitor-event>x</ci-monitor-event>"}},
+    {"type": "user", "message": {"content": "<local-command-stdout>x</local-command-stdout>"}},
     {"type": "user", "isCompactSummary": True, "message": {"content": "This session is being continued"}},
     {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
      "message": {"content": 'Another Claude session sent a message:\n<agent-message from="a1">子の報告</agent-message>'}},
@@ -210,6 +212,20 @@ def test_machine_notices_do_not_end_the_request(tmp_path, provider, record):
     chat.add(record)
     chat.say("assistant", "最終回答です")
     assert _collect(root, tmp_path)["collected"][0]["rawExcerpt"] == "最終回答です"
+
+
+@pytest.mark.parametrize("record", [
+    {"type": "assistant", "isApiErrorMessage": True, "message": {"stop_reason": "stop_sequence", "content": "API Error: 500"}},
+    {"type": "assistant", "message": {"stop_reason": None, "content": "書きかけの"}},
+])
+def test_error_or_unfinished_text_is_not_an_answer(tmp_path, record):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.add(record)
+    assert _collect(root, tmp_path)["collected"] == []
+    chat.say("assistant", "依頼への回答です")
+    assert len(_collect(root, tmp_path)["collected"]) == 1
 
 
 def test_answer_rejected_by_a_stop_hook_is_not_collected(tmp_path):
@@ -248,9 +264,10 @@ def test_unsent_second_request_does_not_keep_the_first_answer_as_current(tmp_pat
 
 def test_text_that_cannot_be_sent_is_refused_before_anything_is_written(tmp_path):
     root = _topic(tmp_path, "claude")
-    bad = {"topicSlug": "t1", "prompt": "\ud800", "providers": ["claude"]}
-    assert deck_bridge.preview_deck_dispatch(root, bad)["ok"] is False
-    ok = {**bad, "prompt": "p", "dryRun": False, "reviewedDigest": "\ud800"}
+    fine = {"topicSlug": "t1", "prompt": "p", "providers": ["claude"]}
+    for bad in ({"prompt": "\ud800"}, {"providers": ["claude", "\ud800"]}, {"idempotencyKey": "\ud800"}):
+        assert deck_bridge.preview_deck_dispatch(root, {**fine, **bad})["ok"] is False
+    ok = {**fine, "dryRun": False, "reviewedDigest": "\ud800"}
     assert deck_bridge.enqueue_deck_dispatch(root, ok)["status_code"] == 409
 
 
