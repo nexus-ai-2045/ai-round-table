@@ -89,7 +89,7 @@ ChatHub / Chorus 系のマルチモデル並列チャットは「同じ質問を
 - **nrslib/takt**（MIT）は YAML 状態遷移、`definitionHistory`、`answeredBy` と `source` の分離、人間に必ず返す 6 種の質問を備え、設計来歴分離に最も近い（ただしローカル実行ログ中心）。
 - **BloopAI/vibe-kanban**（Apache-2.0）は商用運営を終了し、**smtg-ai/claude-squad** は AGPL-3.0 のためコード流用不可。
 - **karpathy/autoresearch** は frozen eval と `keep`/`discard` ラチェットで回帰を防ぐ。
-- **マルチエージェント討論の収束研究**: Choi et al.（2025, <https://arxiv.org/abs/2508.17536>）、Wynn et al.（2025, <https://arxiv.org/abs/2509.05396>）、Yao et al.（2025, <https://arxiv.org/abs/2509.23055>）、Tran & Kiela（2026, <https://arxiv.org/abs/2604.02460>）、Agachan et al.（2026, <https://arxiv.org/abs/2609.14767>）は、迎合による劣化・主観差し戻しループの害・外部検証なしの自己修正失敗を報告しており、独立並列回答＋匿名反証 1 回＋決定論的ゲートを裏付ける。
+- **マルチエージェント討論と自己修正の研究**: 討論の迎合劣化・主観差し戻しループの害は Choi et al.（2025, <https://arxiv.org/abs/2508.17536>）、Wynn et al.（2025, <https://arxiv.org/abs/2509.05396>）、Yao et al.（2025, <https://arxiv.org/abs/2509.23055>）、Tran & Kiela（2026, <https://arxiv.org/abs/2604.02460>）、Agachan et al.（2026, <https://arxiv.org/abs/2609.14767>）が報告している。外部検証なしの自己修正失敗は Huang et al.（2023, <https://arxiv.org/abs/2310.01798>）が報告している。これらは独立並列回答・匿名反証 1 回・決定論的ゲートを採る設計判断と整合する（有効性の証明ではない）。
 
 ## 人間裁定を残す設計への外部的な裏付け
 

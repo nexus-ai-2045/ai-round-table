@@ -27,7 +27,7 @@
 | 設計合議と決定来歴 | 独自実装が必要 | 既存 `journal.json` と `memory_db` をそのまま使える | 14 製品調査で Git 管理の永続議事録 SSOT を持つものは 0 件 |
 | 根拠 | — | [VukanCekic/orca-council](https://github.com/VukanCekic/orca-council) の証跡構成と [nrslib/takt](https://github.com/nrslib/takt) の来歴分離（ともに MIT） | [stablyai/orca](https://github.com/stablyai/orca)、[pingdotgg/t3code](https://github.com/pingdotgg/t3code)、[BloopAI/vibe-kanban](https://github.com/BloopAI/vibe-kanban) |
 
-外部 14 事例（ローカル固定スナップショット 4 件、外部オーケストレータ 6 件、ベンダー実行層 4 件）を確認したところ、実装実行ツールはすべて「並列 worktree や VM でエージェントを走らせ、Diff と PR を人間が確認する」操縦盤であり、複数 AI 間の設計議論や決定理由を Git 管理の正本として保持していませんでした。`t3code` の内部イベントログも有限リプレイ窓であり、永続再現はできません。`orca-council` は `.council/` を `.gitignore` 対象にしているため Git 正本には残りません。`BloopAI/vibe-kanban` は商用運営を終了しており、Conductor は非公開ソースです。
+外部 14 事例（ローカル固定スナップショット 4 件、外部オーケストレータ 6 件、ベンダー実行層 4 件）を確認したところ、実装実行ツールはすべて「並列 worktree や VM、Docker コンテナでエージェントを走らせ、Diff と PR を人間が確認する」操縦盤であり、複数 AI 間の設計議論や決定理由を Git 管理の正本として保持していませんでした。`t3code` の内部イベントログも有限リプレイ窓であり、永続再現はできません。`orca-council` は `.council/` を `.gitignore` 対象にしているため Git 正本には残りません。`BloopAI/vibe-kanban` は商用運営を終了しており、Conductor は非公開ソースです。
 
 ## 推奨方針
 
@@ -102,8 +102,8 @@ flowchart LR
 - **Cerebras** は恒久無料枠がなく、支払方法登録後の `$5` / 30日トライアルのみです（[Cerebras pricing](https://www.cerebras.ai/pricing)）。
 - **Gemini API 無料枠**は入力と応答が改善・学習・人間レビューの対象です（[Gemini API terms](https://aistudio.google.com/docs/terms)）。非公開コードは送信できません。
 - **OpenRouter `:free`** は `20 RPM` / `50 req/day`（累計 `$10` 以上購入で `1,000 req/day`）です（[OpenRouter limits](https://openrouter.ai/docs/api_reference/limits)）。下流ホストが学習利用する場合があり、フォールバック配列に有料モデルを混ぜると自動課金されます（[OpenRouter fallbacks](https://openrouter.ai/docs/guides/routing/model-fallbacks)）。
-- **Groq Free** は組織単位で制限（個別数値は Console 画面依存のため `Unknown`）で、既定非学習・Data Controls で ZDR 設定が可能です（[Groq data docs](https://console.groq.com/docs/your-data)）。
-- **ローカル推論（Ollama / LM Studio）**は Apple Silicon 上の MLX で動作し、外部送信ゼロで非公開コードの要約・一次分類に最適です（[Ollama LICENSE](https://github.com/ollama/ollama/blob/main/LICENSE) MIT / [LM Studio terms](https://lmstudio.ai/app-terms)）。並列実行時のユニファイドメモリ競合が律速です。
+- **Groq Free** は組織単位で制限（個別数値は Console 画面依存のため `Unknown`）で、既定非学習・Data Controls で ZDR 設定が可能です（非 ZDR 時は障害解析や不正調査のため最大 30 日の臨時ログ保持があり得ます。[Groq data docs](https://console.groq.com/docs/your-data)）。
+- **ローカル推論（Ollama / LM Studio）**は Apple Silicon 上の Metal/MLX 経路で動作し、外部送信ゼロで非公開コードの要約・一次分類に最適です（[Ollama LICENSE](https://github.com/ollama/ollama/blob/main/LICENSE) MIT / [LM Studio terms](https://lmstudio.ai/app-terms)）。並列実行時のユニファイドメモリ競合が律速です。
 
 | 用途 | 機密度 | 割り当て先 | 制約・注意点 |
 |---|---|---|---|
@@ -151,6 +151,6 @@ flowchart LR
 
 1. **既定の実装実行先**: 推奨既定値は「ローカル CLI（`codex exec --json` / `claude -p --worktree`）＋必要時のみ `takt`」。
 2. **Wave 8 の最優先対象**: 推奨既定値は「① `label_to_model` と `dead ends` を含む来歴スキーマ拡張、② `agy usage --json` 残量観測の追加、③ 1クリック実装アダプタ（dry-run 既定）」。
-3. **ローカル推論の導入**: 推奨既定値は「Apple Silicon 上に Ollama（MLX）を入れ、非公開コードの要約・一次チェックだけ逃がす」。実機メモリ容量と許容速度は未計測（`Unknown`）です。
+3. **ローカル推論の導入**: 推奨既定値は「Apple Silicon 上に Ollama（Metal/MLX）を入れ、非公開コードの要約・一次チェックだけ逃がす」。実機メモリ容量と許容速度は未計測（`Unknown`）です。
 4. **無料 API 枠の用途限定**: 推奨既定値は「Gemini 無料枠と OpenRouter `:free` は公開情報のみに限定し、機密リポには使わない」。
 5. **Groq ZDR の有効化有無**: 推奨既定値は「Groq Free を使う場合は Console で ZDR を有効化し、未確認の間は非公開コードを送らない」。
