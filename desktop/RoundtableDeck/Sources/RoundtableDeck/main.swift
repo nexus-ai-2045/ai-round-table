@@ -146,7 +146,7 @@ func liveDispatchReviewText(_ shown: BridgeDispatchPreview) -> String {
 }
 
 @MainActor
-func confirmLiveDispatch(_ shown: BridgeDispatchPreview) -> Bool {
+func confirmLiveDispatch(_ shown: BridgeDispatchPreview, topicSlug: String) -> Bool {
     let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 300))
     textView.isEditable = false
     textView.font = .systemFont(ofSize: 12)
@@ -156,7 +156,7 @@ func confirmLiveDispatch(_ shown: BridgeDispatchPreview) -> Bool {
     scroll.documentView = textView
 
     let alert = NSAlert()
-    alert.messageText = "\(shown.recipients.count)席へ実送信しますか？"
+    alert.messageText = "話題「\(topicSlug)」の\(shown.recipients.count)席へ実送信しますか？"
     alert.informativeText = "この宛先と本文で送ります。表示の後に変わっていれば、送らずに止まります。"
     alert.accessoryView = scroll
     // 既定のボタンは取りやめる側にし、Enter の連打で送られないようにする
@@ -462,7 +462,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             completion(false)
                             return
                         }
-                        guard confirmLiveDispatch(shown) else {
+                        guard confirmLiveDispatch(shown, topicSlug: slug) else {
                             viewModel.state.magnetStatusText = "実送信を取りやめました"
                             completion(false)
                             return

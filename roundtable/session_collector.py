@@ -26,38 +26,71 @@ def request_line(invocation_id: str) -> str:
 
 
 def latest_request(invocations: Any, participant: str) -> tuple[str, bool] | None:
-    """席への最新の依頼 (ID, 送ったか)。送達不明も、届いた恐れがあるので送った側に数える。"""
+    """席への最新の依頼 (ID, 送ったか)。送達不明も、届いた恐れがあるので送った側に数える。
+
+    台帳は作った順に並ぶ。最新の依頼が本文に ID の行を持たない物 (コマンドからの依頼など) なら、
+    それより前の依頼への回答を今の回答と言えないので None を返す。
+    """
     found = [
-        (str(rec["requested_at"]), inv_id, rec)
+        (inv_id, rec)
         for inv_id, rec in (invocations.items() if isinstance(invocations, dict) else ())
-        if isinstance(rec, dict) and rec.get("requested_at") and rec.get("participant") == participant
+        if isinstance(rec, dict) and rec.get("participant") == participant
     ]
-    if not found:
+    if not found or not found[-1][1].get("requested_at"):
         return None
-    _, inv_id, rec = max(found, key=lambda row: row[0])
+    inv_id, rec = found[-1]
     claimed = any(key.endswith("_send_claim") for key in rec)
     return inv_id, claimed or rec.get("state") not in ("prepared", "failed")
 
 
 class _AnswerFinder:
-    """会話から最後の回答を拾う。marker があれば、それを含む発言から次の発言までに限る。"""
+    """会話から最後の回答を拾う。
+
+    marker があれば、それを末尾の行に持つ最初の発言から、次の発言までの、作業を終えた回答に限る。
+    作業途中の発言は、前の作業の続きのこともあるので回答に数えない。
+    """
+
+    _WAITING, _ACTIVE, _CLOSED = range(3)
 
     def __init__(self, marker: str | None) -> None:
-        self.marker = marker
-        self.active = marker is None
+        self.state = self._WAITING
         self.text = ""
+        # 引用と区別するため、依頼の末尾に単独の行である時だけ認める (後ろは送信時の包みの閉じタグまで)
+        self.request = marker and re.compile(
+            rf"^{re.escape(marker)}\s*(?:</cross-session-message>|\Z)", re.MULTILINE
+        )
 
     def user(self, text: str) -> None:
-        if self.marker is None or not text.strip():
+        if self.request is None or not text.strip():
             return
-        if self.marker in text:
-            self.active, self.text = True, ""
-        else:
-            self.active = False
+        if self.state == self._ACTIVE:
+            self.state = self._CLOSED
+        elif self.state == self._WAITING and self.request.search(text):
+            self.state = self._ACTIVE
 
-    def assistant(self, text: str) -> None:
-        if self.active and text.strip():
+    def rejected(self) -> None:
+        """直前の回答が差し戻された。直した回答を待つ。"""
+        if self.state == self._ACTIVE:
+            self.text = ""
+
+    def assistant(self, text: str, *, working: bool = False) -> None:
+        if self.request is not None and self.state != self._ACTIVE:
+            return
+        if self.request is not None and working:
+            self.text = ""
+        elif text.strip():
             self.text = text
+
+
+def _is_claude_turn(kind: Any, text: str, *, meta: bool) -> bool:
+    """人か別セッションからの発言か。通知や子エージェントの報告は、今の依頼の続きとして扱う。"""
+    if kind == "peer":
+        return "<cross-session-message" in text
+    return kind in (None, "human") and not meta
+
+
+# Codex が発言の形で差し込む物。依頼の区切りにしない
+_CODEX_NOTICE_PREFIXES = ("<subagent_notification", "<send_user_message_question_reply", "<skill", "<external_")
 
 
 def _strip_markdown_links(text: str) -> str:
@@ -211,15 +244,24 @@ def _parse_claude_jsonl(path: Path, marker: str | None = None) -> dict[str, Any]
             txt = _extract_text_from_content(message.get("content"))
             if txt.strip() and not first_user:
                 first_user = txt
-            if obj.get("isMeta") is not True:
+            origin = obj.get("origin") if isinstance(obj.get("origin"), dict) else {}
+            meta = obj.get("isMeta") is True
+            if meta and txt.startswith("Stop hook feedback:"):
+                answer.rejected()
+            elif obj.get("isCompactSummary") is not True and _is_claude_turn(origin.get("kind"), txt, meta=meta):
                 answer.user(txt)
         elif msg_type == "attachment":
             # 作業中の席に届いた依頼は、発言ではなく順番待ちとして残る
             queued = obj.get("attachment") if isinstance(obj.get("attachment"), dict) else {}
-            if queued.get("type") == "queued_command" and isinstance(queued.get("prompt"), str):
-                answer.user(queued["prompt"])
+            origin = queued.get("origin") if isinstance(queued.get("origin"), dict) else {}
+            txt = _extract_text_from_content(queued.get("prompt"))
+            if queued.get("type") == "queued_command" and _is_claude_turn(origin.get("kind"), txt, meta=False):
+                answer.user(txt)
         elif msg_type == "assistant":
-            answer.assistant(_extract_text_from_content(message.get("content")))
+            answer.assistant(
+                _extract_text_from_content(message.get("content")),
+                working=message.get("stop_reason") == "tool_use",
+            )
 
     last_assistant = answer.text
     repo_name = Path(cwd).name if cwd else ""
@@ -267,13 +309,14 @@ def _parse_codex_jsonl(path: Path, marker: str | None = None) -> dict[str, Any] 
             txt = _extract_text_from_content(payload.get("content"))
             if role == "user" and not _is_codex_wrapper_text(txt):
                 first_user = first_user or txt
-                answer.user(txt)
+                if not txt.lstrip().startswith(_CODEX_NOTICE_PREFIXES):
+                    answer.user(txt)
             elif role == "assistant":
-                answer.assistant(txt)
+                answer.assistant(txt, working=payload.get("phase") == "commentary")
         elif ev_type == "event_msg" and payload.get("type") == "agent_message":
             msg = payload.get("message")
             if isinstance(msg, str):
-                answer.assistant(msg)
+                answer.assistant(msg, working=payload.get("phase") == "commentary")
 
     if not session_id:
         return None

@@ -288,7 +288,7 @@ def _read_collected_opinions(tdir: Path) -> tuple[dict[str, dict[str, Any]], lis
             if sid:
                 by_seat[sid] = item
     diffs = [str(d) for d in (data.get("differences") or []) if str(d).strip()]
-    # 回収した後に新しい依頼を送っていたら、前の依頼への回答は今の回答に数えない
+    # 回収した後に新しい依頼があれば、前の依頼への回答は今の回答に数えない
     try:
         invocations = json.loads((tdir / "journal.json").read_text(encoding="utf-8")).get("invocations")
     except (OSError, ValueError, AttributeError):
@@ -296,7 +296,9 @@ def _read_collected_opinions(tdir: Path) -> tuple[dict[str, dict[str, Any]], lis
     current: dict[str, dict[str, Any]] = {}
     for sid, item in by_seat.items():
         request = latest_request(invocations, str(item.get("provider") or ""))
-        if request is None or not request[1] or item.get("requestId") == request[0]:
+        request_id, sent = request or (None, False)
+        linked = item.get("requestId")
+        if linked == request_id or (linked is None and not sent):
             current[sid] = item
     if len(current) != len(by_seat):
         diffs = compute_comparison_notes(list(current.values()))
@@ -653,6 +655,10 @@ def _parse_dispatch(payload: dict[str, Any]) -> dict[str, Any]:
         return {"ok": False, "message": "不正な topicSlug です"}
     if not prompt:
         return {"ok": False, "message": "prompt が空です"}
+    try:
+        f"{prompt}{mode}{providers}".encode("utf-8")
+    except UnicodeEncodeError:
+        return {"ok": False, "status_code": 400, "message": "送れない文字が含まれています"}
     if not isinstance(providers, list) or not providers:
         return {"ok": False, "status_code": 400, "message": "送信先プロバイダが未指定です"}
     clean_providers = list(dict.fromkeys(
@@ -720,7 +726,7 @@ def enqueue_deck_dispatch(
     inv_ids = [f"deck-{uuid.uuid4().hex[:8]}" for _ in plan["packets"]]
     if not dry_run:
         digest = _reviewed_digest(slug, _dispatch_recipients(plan["packets"], thread_refs))
-        if not hmac.compare_digest(str(payload.get("reviewedDigest") or "").encode("utf-8"), digest.encode("utf-8")):
+        if not hmac.compare_digest(str(payload.get("reviewedDigest") or "").encode("utf-8", "replace"), digest.encode("utf-8")):
             return {
                 "ok": False,
                 "status_code": 409,

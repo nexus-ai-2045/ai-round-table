@@ -145,6 +145,9 @@ def test_words_said_while_still_working_are_not_the_answer(tmp_path, provider):
     working("前の作業を続けています")
     assert _collect(root, tmp_path)["collected"] == []
     chat.say("assistant", "前の作業が終わりました")
+    if provider == "claude":
+        chat.add({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "tool_use"}]}})
+        assert _collect(root, tmp_path)["collected"] == []
     working("依頼の作業を始めます")
     assert _collect(root, tmp_path)["collected"] == []
     chat.say("assistant", "依頼への回答です")
