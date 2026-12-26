@@ -5,7 +5,7 @@ import subprocess
 
 import pytest
 
-from roundtable import ledger
+from roundtable import deck_bridge, ledger
 from roundtable.deck_bridge import build_deck_state
 from roundtable.journal import Journal
 from roundtable.paths import ensure_topic
@@ -94,3 +94,59 @@ def test_plain_root_needs_no_git(tmp_path, monkeypatch):
     calls = _count_git(monkeypatch)
     assert ledger.work_tree_root(tmp_path / "minutes" / "t1") == tmp_path.resolve()
     assert calls == []
+
+
+@pytest.mark.parametrize("ignored", [False, True])
+@pytest.mark.parametrize("damage", ["empty-head", "bad-head", "objects-mode"])
+def test_broken_root_never_reaches_outer_repo(tmp_path, damage, ignored):
+    if damage == "objects-mode" and (os.name == "nt" or os.geteuid() == 0):
+        pytest.skip("権限で壊せない環境")
+    outer = tmp_path / "outer"
+    root = outer / "root"
+    root.mkdir(parents=True)
+    git = lambda cwd, *a: subprocess.run(
+        ["git", "-C", str(cwd), "-c", "user.name=t", "-c", "user.email=t@example.invalid", *a],
+        check=True, capture_output=True, text=True).stdout
+    git(outer, "init", "-q")
+    if ignored:
+        (outer / ".gitignore").write_text("root/\n")
+        git(outer, "add", ".gitignore")
+    git(outer, "commit", "-q", "--allow-empty", "-m", "outer")
+    git(root, "init", "-q")
+    tp = ensure_topic(root, "t1")
+    journal = Journal.load(tp)
+    inv = journal.new_invocation("codex", 1)
+    objects = root / ".git" / "objects"
+    if damage == "objects-mode":
+        objects.chmod(0o600)
+    else:
+        (root / ".git" / "HEAD").write_text("" if damage == "empty-head" else "xx\n")
+    try:
+        tp.journal.write_text(tp.journal.read_text().replace('"prepared"', '"merged"'))
+        with pytest.raises(ledger.LedgerError):
+            Journal.load(tp)
+        with pytest.raises(ledger.LedgerError):
+            journal.set_state(inv, "delivered")
+        if not ignored:
+            with pytest.raises(ledger.LedgerError):
+                create_topic_workspace(root, slug="t2", title="x", repos=["r"], providers=["codex"])
+            assert not (root / "minutes" / "t2" / "journal.json").exists()
+    finally:
+        objects.chmod(0o755)
+    assert git(outer, "log", "--format=%s").splitlines() == ["outer"]
+    assert git(outer, "diff", "--cached", "--name-only") == ""
+
+
+@pytest.mark.skipif(os.name == "nt", reason="symlink の作成に権限が要る")
+@pytest.mark.parametrize("level", ["minutes", "root", "parent"])
+def test_deck_state_rechecks_when_a_parent_becomes_a_link(tmp_path, level):
+    root = tmp_path / "parent" / "root"
+    root.mkdir(parents=True)
+    create_topic_workspace(root, slug="t1", title="x", repos=["r"], providers=["codex"])
+    assert len(build_deck_state(root)["sessions"]) == 1
+    target = {"minutes": root / "minutes", "root": root, "parent": root.parent}[level]
+    moved = target.with_name("moved")
+    target.rename(moved)
+    target.symlink_to(moved, target_is_directory=True)
+    expected = deck_bridge.export_topic(root, "t1").get("status") == "available"
+    assert bool(build_deck_state(root)["sessions"]) == expected
