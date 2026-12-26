@@ -63,6 +63,21 @@ final class DeckViewModel: ObservableObject {
         }
     }
 
+    func resetDraftsForTopicSwitch() {
+        topicDetail = nil
+        memorySearchResults = nil
+        implResultHandoffId = ""
+        implResultSummary = ""
+        implResultEvidence = ""
+        implResultCommit = ""
+        handoffBranch = ""
+        lastCopiedHandoffPrompt = ""
+        showImplReturnForm = false
+        showAdoptForm = false
+        adoptSpecText = ""
+        adoptReasonText = ""
+    }
+
     func selectedTargetProviders() -> [String] {
         guard let session = state.activeSession else { return [] }
         let chosen = session.threads
@@ -86,8 +101,8 @@ struct DeckRootView: View {
     var onDiscoverSessions: (() -> Void)?
     var onBindSession: ((SeatThread, DiscoveredSession) -> Void)?
     var onLoadTopicDetail: ((String) -> Void)?
-    var onHandoffImpl: ((String, String, String) -> Void)?
-    var onRecordImplResult: ((String, String, String, String) -> Void)?
+    var onHandoffImpl: ((String, String, String, @escaping @MainActor (Bool) -> Void) -> Void)?
+    var onRecordImplResult: ((String, String, String, String, @escaping @MainActor (Bool) -> Void) -> Void)?
     var onRecordLearning: ((String, String, String) -> Void)?
     var onCopyPrompt: ((String) -> Void)?
     var onPickRepoFolder: (() -> RepoSpecItem?)?
@@ -421,21 +436,12 @@ struct DeckRootView: View {
                         .onTapGesture {
                             if viewModel.state.activeSessionId != sess.id {
                                 viewModel.state.activeSessionId = sess.id
-                                viewModel.topicDetail = nil
-                                viewModel.memorySearchResults = nil
-                                viewModel.implResultHandoffId = ""
-                                viewModel.lastCopiedHandoffPrompt = ""
-                                viewModel.showImplReturnForm = false
-                                viewModel.showAdoptForm = false
-                                viewModel.adoptSpecText = ""
-                                viewModel.adoptReasonText = ""
+                                viewModel.resetDraftsForTopicSwitch()
                             }
                             if let firstThread = sess.threads.first {
                                 viewModel.state.activeRightProvider = firstThread.provider
                             }
-                            if viewModel.showDetailDrawer {
-                                onLoadTopicDetail?(sess.slug)
-                            }
+                            onLoadTopicDetail?(sess.slug)
                         }
                     }
                 }
@@ -751,8 +757,11 @@ struct DeckRootView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 5))
                         Button("作成＆コピー") {
                             let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
-                            viewModel.handoffBranch = ""
+                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope) { ok in
+                                if ok {
+                                    viewModel.handoffBranch = ""
+                                }
+                            }
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
@@ -1282,7 +1291,11 @@ struct DeckRootView: View {
 
                     Button("実装依頼を作成＆コピー") {
                         let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-                        onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                        onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope) { ok in
+                            if ok {
+                                viewModel.handoffBranch = ""
+                            }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.cyan)
@@ -1309,7 +1322,11 @@ struct DeckRootView: View {
                         Spacer()
                         Button("実装依頼を作成＆コピー") {
                             let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope) { ok in
+                                if ok {
+                                    viewModel.handoffBranch = ""
+                                }
+                            }
                         }
                         .buttonStyle(.borderedProminent)
                         .tint(.cyan)
@@ -1370,11 +1387,14 @@ struct DeckRootView: View {
                     Button("結果を円卓へ保存") {
                         let sum = viewModel.implResultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
                         guard !activeHid.isEmpty, !sum.isEmpty else { return }
-                        onRecordImplResult?(activeHid, sum, viewModel.implResultEvidence, viewModel.implResultCommit)
-                        viewModel.implResultSummary = ""
-                        viewModel.implResultEvidence = ""
-                        viewModel.implResultCommit = ""
-                        viewModel.showImplReturnForm = false
+                        onRecordImplResult?(activeHid, sum, viewModel.implResultEvidence, viewModel.implResultCommit) { ok in
+                            if ok {
+                                viewModel.implResultSummary = ""
+                                viewModel.implResultEvidence = ""
+                                viewModel.implResultCommit = ""
+                                viewModel.showImplReturnForm = false
+                            }
+                        }
                     }
                     .buttonStyle(.borderedProminent)
                     .tint(.green)

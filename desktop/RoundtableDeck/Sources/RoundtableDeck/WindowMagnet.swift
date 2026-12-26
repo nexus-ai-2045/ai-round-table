@@ -77,7 +77,8 @@ struct WindowMagnetLayout {
         gap: CGFloat = 6
     ) -> CGRect {
         let baseLeft = panelOriginX ?? visibleFrame.minX
-        let targetX = max(visibleFrame.minX, baseLeft + panelWidth + gap)
+        let maxTargetX = max(visibleFrame.minX, visibleFrame.maxX - 400)
+        let targetX = min(maxTargetX, max(visibleFrame.minX, baseLeft + panelWidth + gap))
         let targetWidth = max(400, visibleFrame.maxX - targetX)
         let axTopY = screenFrame.maxY - visibleFrame.maxY
         return CGRect(x: targetX, y: axTopY, width: targetWidth, height: visibleFrame.height)

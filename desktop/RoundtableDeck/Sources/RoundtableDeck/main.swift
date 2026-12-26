@@ -79,6 +79,31 @@ func executeSelfTests() -> Int32 {
         return 1
     }
 
+    let clampedRight = WindowMagnetLayout.computeRightWindowFrame(
+        screenFrame: screen,
+        visibleFrame: visible,
+        panelWidth: 700,
+        panelOriginX: 1400,
+        gap: 6
+    )
+    guard clampedRight.origin.x <= visible.maxX - 400 + 0.1,
+          clampedRight.maxX <= visible.maxX + 0.1 else {
+        fputs("SELF_TEST_FAIL: right magnet clamping mismatch \(clampedRight)\n", stderr)
+        return 1
+    }
+
+    MainActor.assumeIsolated {
+        let vm = DeckViewModel(state: DeckState.fixture("default"))
+        vm.implResultSummary = "draft"
+        vm.implResultEvidence = "ev"
+        vm.implResultCommit = "abc"
+        vm.handoffBranch = "feat/x"
+        vm.lastCopiedHandoffPrompt = "prompt"
+        vm.showImplReturnForm = true
+        vm.resetDraftsForTopicSwitch()
+        precondition(vm.implResultSummary.isEmpty && vm.implResultEvidence.isEmpty && vm.implResultCommit.isEmpty && vm.handoffBranch.isEmpty && vm.lastCopiedHandoffPrompt.isEmpty && !vm.showImplReturnForm)
+    }
+
     let gate = DeckState.fixture("delivery_gate")
     guard gate.activeSession?.deliveryGateReason != nil, gate.sessions.count == 3 else {
         fputs("SELF_TEST_FAIL: delivery_gate fixture mismatch\n", stderr)
@@ -325,14 +350,7 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             }
         }
         if merged.activeSession?.slug != oldSlug {
-            viewModel.topicDetail = nil
-            viewModel.memorySearchResults = nil
-            viewModel.implResultHandoffId = ""
-            viewModel.lastCopiedHandoffPrompt = ""
-            viewModel.showImplReturnForm = false
-            viewModel.showAdoptForm = false
-            viewModel.adoptSpecText = ""
-            viewModel.adoptReasonText = ""
+            viewModel.resetDraftsForTopicSwitch()
         }
         viewModel.state = merged
     }
@@ -538,8 +556,11 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     viewModel.topicDetail = fetched
                 }
             },
-            onHandoffImpl: { [weak self] provider, branch, scope in
-                guard let self else { return }
+            onHandoffImpl: { [weak self] provider, branch, scope, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
                 let slug = viewModel.state.activeSession?.slug ?? ""
                 let repo = viewModel.state.activeSession?.repos.first ?? slug
                 Task { @MainActor in
@@ -553,27 +574,36 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             acceptanceCriteria: ["pytest", "formal_verify"]
                         )
                     ), res.ok {
-                        if let prompt = res.handoffPrompt, !prompt.isEmpty {
-                            viewModel.lastCopiedHandoffPrompt = prompt
-                            let pb = NSPasteboard.general
-                            pb.clearContents()
-                            pb.setString(prompt, forType: .string)
-                        }
                         let fetched = await self.bridge.fetchTopicDetail(slug: slug)
                         if viewModel.state.activeSession?.slug == slug {
+                            if let prompt = res.handoffPrompt, !prompt.isEmpty {
+                                viewModel.lastCopiedHandoffPrompt = prompt
+                                let pb = NSPasteboard.general
+                                pb.clearContents()
+                                pb.setString(prompt, forType: .string)
+                            }
                             viewModel.topicDetail = fetched
                             if let latestHid = fetched?.handoffs.first?.id {
                                 viewModel.implResultHandoffId = latestHid
                             }
+                            viewModel.state.magnetStatusText = "\(provider) 向け実装依頼を作成＆コピー: \(branch)"
+                            completion(true)
+                        } else {
+                            completion(false)
                         }
-                        viewModel.state.magnetStatusText = "\(provider) 向け実装依頼を作成＆コピー: \(branch)"
                     } else {
-                        viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
+                        }
+                        completion(false)
                     }
                 }
             },
-            onRecordImplResult: { [weak self] handoffId, summary, evidence, commitSha in
-                guard let self else { return }
+            onRecordImplResult: { [weak self] handoffId, summary, evidence, commitSha, completion in
+                guard let self else {
+                    completion(false)
+                    return
+                }
                 let slug = viewModel.state.activeSession?.slug ?? ""
                 Task { @MainActor in
                     let ok = await self.bridge.postSimple(
@@ -593,10 +623,16 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         let fetched = await self.bridge.fetchTopicDetail(slug: slug)
                         if viewModel.state.activeSession?.slug == slug {
                             viewModel.topicDetail = fetched
+                            viewModel.state.magnetStatusText = "実装結果を円卓へ記録しました"
+                            completion(true)
+                        } else {
+                            completion(false)
                         }
-                        viewModel.state.magnetStatusText = "実装結果を円卓へ記録しました"
                     } else {
-                        viewModel.state.magnetStatusText = "実装結果の記録に失敗（Handoff ID と要約を確認）"
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.state.magnetStatusText = "実装結果の記録に失敗（Handoff ID と要約を確認）"
+                        }
+                        completion(false)
                     }
                 }
             },
