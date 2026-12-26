@@ -378,3 +378,246 @@ def test_wave4_dispatch_delivery_unknown_topic_detail_and_whitespace_repos(tmp_p
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_wave5_memory_consensus_conflicts_questions_and_ideas_endpoints(tmp_path: Path) -> None:
+    from roundtable import deck_bridge
+    from roundtable.roundtable_os import create_topic_workspace
+
+    root = tmp_path.resolve() / "wave5-http"
+    create_topic_workspace(root, slug="w5-topic", title="Wave5 記憶と合議", repos=["repo-a"], providers=["claude", "codex", "grok"])
+    token = "tok-w5"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+
+    def _get(path: str):
+        req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", headers=_auth_headers(token))
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def _post(path: str, payload: dict):
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}{path}",
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    try:
+        # 1. 未認証ガードが新エンドポイントでも効くこと
+        unauth = urllib.request.Request(f"http://127.0.0.1:{port}/api/memory/search?q=test")
+        try:
+            urllib.request.urlopen(unauth, timeout=2)
+            assert False, "expected 401"
+        except urllib.error.HTTPError as exc:
+            assert exc.code == 401
+
+        # 2. AI プロファイル取得
+        st, prof = _get("/api/ai-profiles")
+        assert st == 200 and prof["ok"] is True
+        assert any(p["provider"] == "codex" and p["shortBadge"] == "堅牢実装" for p in prof["profiles"])
+
+        # 3. blocking 名指し質問で自動進行が止まり、回答後に解除されること
+        st, qres = _post("/api/questions/ask", {
+            "topicSlug": "w5-topic",
+            "fromActorType": "ai",
+            "fromActorId": "claude",
+            "toActorId": "codex",
+            "questionText": "境界テストの網羅度は十分か？",
+            "blocking": True,
+        })
+        assert st == 200
+        qid = qres["question"]["questionId"]
+
+        ops = [
+            {"seatId": "s-claude", "provider": "claude", "summary": "同意します", "stance": "agree"},
+            {"seatId": "s-codex", "provider": "codex", "summary": "問題なし 承認", "stance": "agree"},
+        ]
+        st, c_blocked = _post("/api/consensus/evaluate", {
+            "topicSlug": "w5-topic",
+            "opinions": ops,
+            "allowAutoAdopt": True,
+        })
+        assert st == 200
+        assert c_blocked["consensus"]["stage"] == "awaiting_answers"
+        assert c_blocked["consensus"]["autoProceed"] is False
+        assert c_blocked["autoDecision"] is None
+
+        # relay-round に未回答質問が自動注入されること
+        st, rel = _post("/api/relay-round", {
+            "topicSlug": "w5-topic",
+            "focusPrompt": "質問回答を回収",
+            "providers": ["codex"],
+        })
+        assert st == 200
+        assert "境界テストの網羅度は十分か？" in rel["relay"]["packets"][0]["instruction"]
+
+        st, ans = _post("/api/questions/answer", {
+            "questionId": qid,
+            "answerText": "86件パスで網羅確認済み",
+            "answeredByType": "ai",
+            "answeredById": "codex",
+        })
+        assert st == 200 and ans["question"]["status"] == "answered"
+
+        st, c_auto = _post("/api/consensus/evaluate", {
+            "topicSlug": "w5-topic",
+            "opinions": ops,
+            "allowAutoAdopt": True,
+        })
+        assert st == 200
+        assert c_auto["consensus"]["autoProceed"] is True
+        assert c_auto["autoDecision"]["decisionKind"] == "unanimous_auto"
+
+        # 4. 対立カード + 試作ベンチマーク比較 + 解決
+        st, conf = _post("/api/conflicts/open", {
+            "topicSlug": "w5-topic",
+            "title": "記憶検索方式",
+            "conflictKind": "design",
+            "positions": ops,
+        })
+        cid = conf["conflict"]["conflictId"]
+        _post("/api/conflicts/prototype", {
+            "conflictId": cid, "protoId": "a", "label": "FTSのみ", "owner": "grok", "passed": False, "score": 60, "latencyMs": 5.0,
+        })
+        st, p2 = _post("/api/conflicts/prototype", {
+            "conflictId": cid, "protoId": "b", "label": "FTS+LIKE", "owner": "claude", "passed": True, "score": 95, "latencyMs": 11.0,
+        })
+        assert p2["ranking"]["winner"]["id"] == "b"
+        st, res_c = _post("/api/conflicts/resolve", {
+            "conflictId": cid,
+            "strategy": "prototype_win",
+            "winnerId": "b",
+            "rationale": "日本語部分一致テスト通過が案Bのみ",
+            "decidedByType": "system",
+            "decidedById": "consensus",
+        })
+        assert st == 200 and res_c["conflict"]["status"] == "resolved"
+
+        # 5. アイデア登録 -> 新規トピック昇格 -> Sleep統合 -> 日本語検索 -> topic-detail 投影
+        st, idea = _post("/api/ideas/record", {
+            "topicSlug": "w5-topic",
+            "actorType": "ai",
+            "actorId": "grok",
+            "provider": "grok",
+            "title": "自動ベンチマーク生成",
+            "detail": "対立カード作成時に3案ベンチマーク雛形を生成する",
+            "impactScore": 5,
+        })
+        iid = idea["idea"]["ideaId"]
+        st, promo = _post("/api/ideas/promote", {
+            "ideaId": iid,
+            "newTopicSlug": "w5-promoted",
+            "newTopicTitle": "自動ベンチマーク生成",
+        })
+        assert st == 200 and promo["idea"]["status"] == "promoted"
+
+        st, cons = _post("/api/memory/consolidate", {})
+        assert st == 200 and cons["totalDecisions"] >= 2
+
+        st, hits = _get("/api/memory/search?q=%E6%97%A5%E6%9C%AC%E8%AA%9E")
+        assert st == 200 and len(hits["items"]) >= 1
+
+        st, detail = _get("/api/topic-detail?slug=w5-topic")
+        assert st == 200
+        assert "memory" in detail and "consensus" in detail and "statechartMermaid" in detail
+        assert detail["memory"]["actorCounts"]["ai"] >= 1
+        assert len(detail["memory"]["decisions"]) == 2
+        by_kind = {d["decisionKind"]: d for d in detail["memory"]["decisions"]}
+        assert by_kind["unanimous_auto"]["decidedByType"] == "system"
+        assert "spec_adopt" not in by_kind
+        assert len(detail["memory"]["conflicts"]) == 1
+        assert len(detail["memory"]["questions"]) == 1
+        assert len(detail["memory"]["ideas"]) == 1
+
+        # 6. 不正 ideaId 昇格で孤児トピックが作られないこと + 既昇格 idea の再昇格拒否
+        orphan_slug = "w5-should-not-exist"
+        for bad_idea in ("missing-idea-id", iid):
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ideas/promote",
+                data=json.dumps({"ideaId": bad_idea, "newTopicSlug": orphan_slug, "newTopicTitle": "orphan"}).encode("utf-8"),
+                headers=_auth_headers(token, json_body=True),
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=2)
+                assert False, f"expected 400 for {bad_idea}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+        assert not (root / "minutes" / orphan_slug).exists()
+
+        # 7. 不正JSON型・NaN・bool が HTTP 400 で返ること（クラッシュしない）
+        for path, bad_payload in [
+            ("/api/conflicts/prototype", {"conflictId": cid, "protoId": "bad", "score": [1], "passed": True}),
+            ("/api/conflicts/prototype", {"conflictId": cid, "protoId": "bad", "score": "NaN", "passed": True}),
+            ("/api/ideas/record", {"topicSlug": "w5-topic", "title": "bad", "impactScore": {"a": 1}}),
+            ("/api/ideas/record", {"topicSlug": "w5-topic", "title": "bad2", "impactScore": True}),
+        ]:
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers=_auth_headers(token, json_body=True),
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=2)
+                assert False, f"expected 400 for {path} {bad_payload}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wave5_collect_extracts_multiline_signals_from_raw_excerpt(tmp_path: Path, monkeypatch) -> None:
+    from roundtable import deck_bridge, memory_db
+    from roundtable.roundtable_os import create_topic_workspace
+
+    root = tmp_path.resolve() / "w5-collect"
+    create_topic_workspace(root, slug="w5-sig", title="シグナル抽出", repos=["repo-a"], providers=["claude", "codex"])
+    raw_multiline = (
+        "設計方針には同意します。\n"
+        "[BLOCKING] @codex: 排他ロックの再入境界を確認してください\n"
+        "改善案: 合議結果を自動で比較表に出す\n"
+    )
+    monkeypatch.setattr(
+        deck_bridge,
+        "collect_topic_responses",
+        lambda _root, slug: {
+            "topicSlug": slug,
+            "collected": [{
+                "seatId": "seat-claude",
+                "provider": "claude",
+                "summary": " ".join(raw_multiline.splitlines()),
+                "rawExcerpt": raw_multiline,
+            }],
+            "differences": [],
+        },
+    )
+    token = "tok-sig"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/collect",
+            data=json.dumps({"topicSlug": "w5-sig"}).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["ok"] is True
+            assert body["extractedQuestions"] == 1
+            assert body["extractedIdeas"] == 1
+        bundle = memory_db.get_topic_memory_bundle(root, "w5-sig")
+        assert len(bundle["questions"]) == 1 and bundle["questions"][0]["blocking"] is True
+        assert len(bundle["ideas"]) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

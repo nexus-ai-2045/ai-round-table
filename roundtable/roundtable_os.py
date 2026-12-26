@@ -114,7 +114,7 @@ def _update_journal(
     mutator,
     *,
     commit_message: str = "roundtable-os: update journal",
-) -> dict[str, Any]:
+) -> Any:
     clean = validate_slug(slug)
     tdir = topic_dir(root, clean)
     tdir.mkdir(parents=True, exist_ok=True)
@@ -154,10 +154,18 @@ def adopt_spec(
     rejected_alternatives: list[str] | None = None,
     constraints: list[str] | None = None,
     sqlew_sync_status: str = "pending",
+    decided_by_type: str = "human",
+    decided_by_id: str = "chair",
+    decision_kind: str = "spec_adopt",
 ) -> dict[str, Any]:
-    """人間裁定を確定し、不変の specs/spec_vN.md と workspace.adopt を原子的記録する。"""
+    """裁定を確定し、不変の specs/spec_vN.md と workspace.adopt を原子的記録する。"""
     if not text.strip() or not reason.strip():
         raise ValueError("text and reason are required for human adoption")
+    clean_by_type = (decided_by_type or "human").strip().lower()
+    if clean_by_type not in ("human", "ai", "system"):
+        raise ValueError(f"invalid decided_by_type: {decided_by_type!r}")
+    clean_by_id = (decided_by_id or "chair").strip() or "chair"
+    clean_dec_kind = (decision_kind or "spec_adopt").strip().lower() or "spec_adopt"
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
         prior_nums: list[int] = []
@@ -181,9 +189,10 @@ def adopt_spec(
         spec_md = (
             f"# Adopted Spec {spec_version} ({slug})\n\n"
             f"- Decision ID: `{action_id}`\n"
+            f"- Decided By: `{clean_by_type}:{clean_by_id}` (`{clean_dec_kind}`)\n"
             f"- Adopted At: `{at}`\n\n"
             f"## 採用仕様\n{text.strip()}\n\n"
-            f"## 人間の採用理由\n{reason.strip()}\n\n"
+            f"## 採用理由\n{reason.strip()}\n\n"
             f"## 却下案\n"
             + ("\n".join(f"- {r}" for r in rejected) if rejected else "- (なし)")
             + "\n\n## 禁止・制約事項\n"
@@ -203,6 +212,9 @@ def adopt_spec(
             "rejected_alternatives": rejected,
             "constraints": cons,
             "sqlew_sync_status": sqlew_sync_status,
+            "decided_by_type": clean_by_type,
+            "decided_by_id": clean_by_id,
+            "decision_kind": clean_dec_kind,
             "at": at,
         }
         journal["human_actions"].append(record)
@@ -525,8 +537,9 @@ def build_relay_packets(
     focus_prompt: str,
     target_providers: list[str],
     quoted_opinions: list[dict[str, str]] | None = None,
+    open_questions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """前回回答の引用と論点フォーカスを束ねて次ラウンド（引用リレー）を記録・生成する。"""
+    """前回回答の引用と論点フォーカス・未回答名指し質問を束ねて次ラウンド（引用リレー）を記録・生成する。"""
     if not focus_prompt.strip():
         raise ValueError("focus_prompt is required")
     if not target_providers:
@@ -541,6 +554,7 @@ def build_relay_packets(
         for q in quotes
         if str(q.get("summary") or "").strip()
     )
+    pending_qs = [q for q in (open_questions or []) if isinstance(q, dict) and str(q.get("status") or "open") == "open"]
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
         next_round = int(journal.get("round") or 1) + 1
@@ -550,13 +564,28 @@ def build_relay_packets(
 
         packets = []
         for prov in target_providers:
+            prov_key = (prov or "").strip().lower()
+            seat_qs = [
+                q for q in pending_qs
+                if str(q.get("toActorId") or q.get("to_actor_id") or "").strip().lower() == prov_key
+            ]
+            qa_block = ""
+            if seat_qs:
+                lines = ["\n## 名指し質問（要回答）"]
+                for q in seat_qs:
+                    blk = "[BLOCKING] " if q.get("blocking") else ""
+                    from_id = str(q.get("fromActorId") or q.get("from_actor_id") or "other")
+                    qtxt = str(q.get("questionText") or q.get("question_text") or "").strip()
+                    lines.append(f"- {blk}({from_id} → @{prov_key}): {qtxt}")
+                qa_block = "\n".join(lines) + "\n"
             instruction = (
                 f"[Round {next_round} 引用リレー / {prov}]\n"
                 f"以下の他席の要点を踏まえ、相違点・リスク・改善案に絞って回答してください。\n"
                 + (f"\n{quote_block}\n" if quote_block else "")
+                + qa_block
                 + f"\n## 座長からの追加論点\n{focus_prompt.strip()}\n"
             )
-            packets.append({"provider": prov, "round": next_round, "instruction": instruction})
+            packets.append({"provider": prov, "round": next_round, "instruction": instruction, "questionCount": len(seat_qs)})
 
         record = {
             "id": action_id,

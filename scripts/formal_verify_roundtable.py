@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Roundtable Deck 形式検証ツール（有界 BFS 状態空間検査 + 実コード差分検証）。
 
-Java/TLC 未導入の環境でも依存ゼロ・数秒で決定論的に実行でき、8つの核心不変条件について
+Java/TLC 未導入の環境でも依存ゼロ・数秒で決定論的に実行でき、12個の核心不変条件について
 1) 有界状態空間上の全到達可能インターリービングを網羅探索し、
 2) 実際の Python モジュール（roundtable_os / deck_bridge / seat_adapters / neku_mode）を
    直接駆動してモデルと実コードの乖離（違反）を検出する。
@@ -247,7 +247,7 @@ def run_bfs_model_check() -> dict[str, Any]:
 
 
 def run_differential_real_code_checks() -> list[dict[str, Any]]:
-    """モデルと同じ6つの不変条件を実コードで直接駆動して確認する。"""
+    """モデルと同じ12個の不変条件を実コードで直接駆動して確認する。"""
     failures: list[dict[str, Any]] = []
     tmp_dir = Path(tempfile.mkdtemp(prefix="rt-formal-")).resolve()
     try:
@@ -431,6 +431,101 @@ def run_differential_real_code_checks() -> list[dict[str, Any]]:
                 "invariant": "StrictMultiRepoAel",
                 "message": "path=None 混在構成が誤って passed を返した",
             })
+
+        # 6. HumanAiActorSeparation + DecisionProvenanceRequired + BiTemporalNoSilentLoss
+        from roundtable import consensus, memory_db
+
+        invalid_actor_rejected = False
+        try:
+            memory_db.upsert_memory_event(
+                root,
+                topic_slug="fv-topic",
+                event_kind="opinion",
+                actor_type="robot_unknown",
+                actor_id="x",
+                title="bad",
+                content="bad",
+                source_uri="test://bad",
+            )
+        except ValueError:
+            invalid_actor_rejected = True
+        if not invalid_actor_rejected:
+            failures.append({
+                "invariant": "HumanAiActorSeparation",
+                "message": "不正な actor_type が memory_db で拒否されなかった",
+            })
+        h_evt = memory_db.upsert_memory_event(
+            root, topic_slug="fv-topic", event_kind="prompt", actor_type="human",
+            actor_id="chair", title="座長方針", content="設計比較を実施", source_uri="topic://fv-topic/prompt",
+        )
+        memory_db.upsert_memory_event(
+            root, topic_slug="fv-topic", event_kind="opinion", actor_type="ai",
+            actor_id="claude", provider="claude", title="Claude意見", content="同意します", source_uri="session://claude/1",
+        )
+        bundle = memory_db.get_topic_memory_bundle(root, "fv-topic")
+        if bundle["actorCounts"]["human"] < 1 or bundle["actorCounts"]["ai"] < 1:
+            failures.append({
+                "invariant": "HumanAiActorSeparation",
+                "message": f"人間/AI分離カウントが不正: {bundle['actorCounts']}",
+            })
+
+        empty_rat_rejected = False
+        try:
+            memory_db.record_decision(
+                root, topic_slug="fv-topic", decision_kind="chair_override",
+                decided_by_type="human", decided_by_id="chair", summary="x",
+                rationale="   ", evidence_uris=["topic://fv-topic/spec_v1.md"],
+            )
+        except ValueError:
+            empty_rat_rejected = True
+        empty_uri_rejected = False
+        try:
+            memory_db.record_decision(
+                root, topic_slug="fv-topic", decision_kind="chair_override",
+                decided_by_type="human", decided_by_id="chair", summary="x",
+                rationale="理由あり", evidence_uris=[],
+            )
+        except ValueError:
+            empty_uri_rejected = True
+        if not empty_rat_rejected or not empty_uri_rejected:
+            failures.append({
+                "invariant": "DecisionProvenanceRequired",
+                "message": f"空の理由または根拠URIなしの決定が拒否されなかった (rat={empty_rat_rejected}, uri={empty_uri_rejected})",
+            })
+
+        # 7. BlockingQuestionBlocksAutoProceed
+        agree_ops = [
+            {"seatId": "s1", "provider": "claude", "summary": "同意します", "stance": "agree"},
+            {"seatId": "s2", "provider": "codex", "summary": "LGTM 承認", "stance": "agree"},
+        ]
+        blocked = consensus.evaluate_round_consensus(agree_ops, open_blocking_questions=1)
+        unblocked = consensus.evaluate_round_consensus(agree_ops, open_blocking_questions=0)
+        if blocked["autoProceed"] or blocked["stage"] != "awaiting_answers":
+            failures.append({
+                "invariant": "BlockingQuestionBlocksAutoProceed",
+                "message": f"blocking 質問があるのに autoProceed が止まらなかった: {blocked}",
+            })
+        if not unblocked["autoProceed"] or unblocked["stage"] != "unanimous_auto_ready":
+            failures.append({
+                "invariant": "BlockingQuestionBlocksAutoProceed",
+                "message": f"blocking 0 全員一致で autoProceed にならなかった: {unblocked}",
+            })
+
+        # 8. BiTemporalNoSilentLoss
+        new_evt = memory_db.supersede_event(
+            root, h_evt["eventId"],
+            topic_slug="fv-topic", event_kind="prompt", actor_type="human",
+            actor_id="chair", title="座長方針v2", content="設計比較に加え形式検証も必須",
+            source_uri="topic://fv-topic/prompt-v2",
+        )
+        memory_db.consolidate_memory(root)
+        all_hits = memory_db.search_memory(root, "座長方針", topic_slug="fv-topic", include_superseded=True)["items"]
+        old_after = next((e for e in all_hits if e["eventId"] == h_evt["eventId"]), None)
+        if old_after is None or not old_after.get("validTo") or old_after.get("supersededBy") != new_evt["eventId"]:
+            failures.append({
+                "invariant": "BiTemporalNoSilentLoss",
+                "message": f"置換履歴が欠損または valid_to/superseded_by 未設定: {old_after}",
+            })
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
     return failures
@@ -445,11 +540,16 @@ def render_mermaid() -> str:
         "    idle --> delivered: dispatch(dryRun=false, Tier1)",
         "    idle --> delivery_unknown: DeliveryUnknownError",
         "    prepared --> delivered: send",
-        "    delivered --> validated: human_reconcile",
-        "    delivered --> failed: human_reconcile",
-        "    delivery_unknown --> validated: human_reconcile (NO auto-retry)",
-        "    delivery_unknown --> failed: human_reconcile (NO auto-retry)",
-        "    validated --> [*]: adopt_spec -> Spec vN",
+        "    delivered --> collecting: collect",
+        "    delivery_unknown --> collecting: human_reconcile (NO auto-retry)",
+        "    collecting --> awaiting_answers: blocking @question",
+        "    awaiting_answers --> collecting: answer",
+        "    collecting --> unanimous_auto_ready: all agree & blocking=0",
+        "    collecting --> prototype_arena: design conflict (<=3 protos)",
+        "    collecting --> chair_escalation: irreversible / preference",
+        "    unanimous_auto_ready --> [*]: auto_adopt (rationale + URI)",
+        "    prototype_arena --> [*]: winner_adopt (benchmark)",
+        "    chair_escalation --> [*]: chair_adopt (rationale + URI)",
         "```",
     ])
 
@@ -480,6 +580,10 @@ def main(argv: list[str] | None = None) -> int:
             "LedgerCleanAfterMutation",
             "SpecMonotonicAndStaleDetected",
             "StrictMultiRepoAel",
+            "HumanAiActorSeparation",
+            "DecisionProvenanceRequired",
+            "BlockingQuestionBlocksAutoProceed",
+            "BiTemporalNoSilentLoss",
         ],
         "violations": all_violations,
     }
