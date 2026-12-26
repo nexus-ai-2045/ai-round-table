@@ -526,10 +526,98 @@ def test_wave5_memory_consensus_conflicts_questions_and_ideas_endpoints(tmp_path
         assert st == 200
         assert "memory" in detail and "consensus" in detail and "statechartMermaid" in detail
         assert detail["memory"]["actorCounts"]["ai"] >= 1
-        assert len(detail["memory"]["decisions"]) >= 2
+        assert len(detail["memory"]["decisions"]) == 2
+        by_kind = {d["decisionKind"]: d for d in detail["memory"]["decisions"]}
+        assert by_kind["unanimous_auto"]["decidedByType"] == "system"
+        assert "spec_adopt" not in by_kind
         assert len(detail["memory"]["conflicts"]) == 1
         assert len(detail["memory"]["questions"]) == 1
         assert len(detail["memory"]["ideas"]) == 1
+
+        # 6. 不正 ideaId 昇格で孤児トピックが作られないこと + 既昇格 idea の再昇格拒否
+        orphan_slug = "w5-should-not-exist"
+        for bad_idea in ("missing-idea-id", iid):
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/ideas/promote",
+                data=json.dumps({"ideaId": bad_idea, "newTopicSlug": orphan_slug, "newTopicTitle": "orphan"}).encode("utf-8"),
+                headers=_auth_headers(token, json_body=True),
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=2)
+                assert False, f"expected 400 for {bad_idea}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+        assert not (root / "minutes" / orphan_slug).exists()
+
+        # 7. 不正JSON型・NaN・bool が HTTP 400 で返ること（クラッシュしない）
+        for path, bad_payload in [
+            ("/api/conflicts/prototype", {"conflictId": cid, "protoId": "bad", "score": [1], "passed": True}),
+            ("/api/conflicts/prototype", {"conflictId": cid, "protoId": "bad", "score": "NaN", "passed": True}),
+            ("/api/ideas/record", {"topicSlug": "w5-topic", "title": "bad", "impactScore": {"a": 1}}),
+            ("/api/ideas/record", {"topicSlug": "w5-topic", "title": "bad2", "impactScore": True}),
+        ]:
+            bad_req = urllib.request.Request(
+                f"http://127.0.0.1:{port}{path}",
+                data=json.dumps(bad_payload).encode("utf-8"),
+                headers=_auth_headers(token, json_body=True),
+                method="POST",
+            )
+            try:
+                urllib.request.urlopen(bad_req, timeout=2)
+                assert False, f"expected 400 for {path} {bad_payload}"
+            except urllib.error.HTTPError as exc:
+                assert exc.code == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_wave5_collect_extracts_multiline_signals_from_raw_excerpt(tmp_path: Path, monkeypatch) -> None:
+    from roundtable import deck_bridge, memory_db
+    from roundtable.roundtable_os import create_topic_workspace
+
+    root = tmp_path.resolve() / "w5-collect"
+    create_topic_workspace(root, slug="w5-sig", title="シグナル抽出", repos=["repo-a"], providers=["claude", "codex"])
+    raw_multiline = (
+        "設計方針には同意します。\n"
+        "[BLOCKING] @codex: 排他ロックの再入境界を確認してください\n"
+        "改善案: 合議結果を自動で比較表に出す\n"
+    )
+    monkeypatch.setattr(
+        deck_bridge,
+        "collect_topic_responses",
+        lambda _root, slug: {
+            "topicSlug": slug,
+            "collected": [{
+                "seatId": "seat-claude",
+                "provider": "claude",
+                "summary": " ".join(raw_multiline.splitlines()),
+                "rawExcerpt": raw_multiline,
+            }],
+            "differences": [],
+        },
+    )
+    token = "tok-sig"
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token=token)
+    port = server.server_address[1]
+    t = threading.Thread(target=server.serve_forever, daemon=True)
+    t.start()
+    try:
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/collect",
+            data=json.dumps({"topicSlug": "w5-sig"}).encode("utf-8"),
+            headers=_auth_headers(token, json_body=True),
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=3) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+            assert body["ok"] is True
+            assert body["extractedQuestions"] == 1
+            assert body["extractedIdeas"] == 1
+        bundle = memory_db.get_topic_memory_bundle(root, "w5-sig")
+        assert len(bundle["questions"]) == 1 and bundle["questions"][0]["blocking"] is True
+        assert len(bundle["ideas"]) == 1
     finally:
         server.shutdown()
         server.server_close()

@@ -163,3 +163,59 @@ def test_sync_topic_to_memory_is_idempotent(tmp_path: Path) -> None:
     bundle = memory_db.get_topic_memory_bundle(root, "sync-t")
     event_ids = [e["eventId"] for e in bundle["events"]]
     assert len(event_ids) == len(set(event_ids))
+
+
+def test_like_escape_supersede_guard_and_conflict_guards(tmp_path: Path) -> None:
+    root = tmp_path.resolve()
+    e1 = memory_db.upsert_memory_event(
+        root, topic_slug="esc", event_kind="opinion", actor_type="ai",
+        actor_id="claude", title="memory_dbチェック", content="通常の本文", source_uri="session://1",
+    )
+    memory_db.upsert_memory_event(
+        root, topic_slug="esc", event_kind="opinion", actor_type="ai",
+        actor_id="codex", title="memoryXdbチェック", content="誤一致対象", source_uri="session://2",
+    )
+    # % と _ がワイルドカード展開されないこと
+    assert memory_db.search_memory(root, "%", topic_slug="esc")["items"] == []
+    hits_underscore = memory_db.search_memory(root, "memory_db", topic_slug="esc")["items"]
+    assert [h["eventId"] for h in hits_underscore] == [e1["eventId"]]
+
+    # 自己置換・二重置換の拒否
+    with pytest.raises(ValueError, match="differ"):
+        memory_db.supersede_event(
+            root, e1["eventId"], new_event_id=e1["eventId"],
+            topic_slug="esc", event_kind="opinion", actor_type="ai",
+            actor_id="claude", title="self", content="self", source_uri="session://1b",
+        )
+    memory_db.supersede_event(
+        root, e1["eventId"],
+        topic_slug="esc", event_kind="opinion", actor_type="ai",
+        actor_id="claude", title="v2", content="v2", source_uri="session://1c",
+    )
+    with pytest.raises(ValueError, match="already superseded"):
+        memory_db.supersede_event(
+            root, e1["eventId"],
+            topic_slug="esc", event_kind="opinion", actor_type="ai",
+            actor_id="claude", title="v3", content="v3", source_uri="session://1d",
+        )
+
+    # 解決済み conflict と不正 strategy の拒否
+    conf = memory_db.open_conflict(root, topic_slug="esc", title="競合", conflict_kind="design", positions=[])
+    with pytest.raises(ValueError, match="invalid resolution strategy"):
+        memory_db.resolve_conflict(
+            root, conf["conflictId"], strategy="bogus", winner_id="a",
+            rationale="r", decided_by_type="human", decided_by_id="chair",
+        )
+    memory_db.resolve_conflict(
+        root, conf["conflictId"], strategy="prototype_win", winner_id="a",
+        rationale="実測勝案", decided_by_type="system", decided_by_id="consensus",
+    )
+    with pytest.raises(ValueError, match="already resolved"):
+        memory_db.add_prototype_benchmark(
+            root, conf["conflictId"], proto_id="p9", label="late", owner="codex", passed=True, score=90,
+        )
+    with pytest.raises(ValueError, match="already resolved"):
+        memory_db.resolve_conflict(
+            root, conf["conflictId"], strategy="chair_override", winner_id="b",
+            rationale="再解決", decided_by_type="human", decided_by_id="chair",
+        )

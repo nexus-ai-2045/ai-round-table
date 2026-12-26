@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import sqlite3
 import uuid
@@ -78,8 +79,30 @@ def memory_db_path(root: Path) -> Path:
     return _memory_dir(root) / "roundtable_memory.sqlite3"
 
 
+def adopt_decision_id(slug: str, action_id: str) -> str:
+    return _stable_id("dec-adopt", validate_slug(slug), action_id)
+
+
 def _memory_lock_path(root: Path) -> Path:
-    return _memory_dir(root) / "memory.lock"
+    lock_dir = Path(root).resolve() / ".locks"
+    lock_dir.mkdir(parents=True, exist_ok=True)
+    return lock_dir / "memory.lock"
+
+
+def _ensure_finite_float(value: Any, field: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(f"{field} must be a finite number")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{field} must be a finite number") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{field} must be finite (NaN/Inf not allowed)")
+    return num
+
+
+def _escape_like(text: str) -> str:
+    return text.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
 
 _SCHEMA_SQL = """
@@ -533,9 +556,13 @@ def supersede_event(
 ) -> dict[str, Any]:
     """既存イベントを削除せず valid_to と superseded_by を設定し、新イベントへ置換リンクを張る。"""
     with _locked_db(root) as conn:
-        old = conn.execute("SELECT event_id FROM memory_events WHERE event_id = ?", (old_event_id,)).fetchone()
+        old = conn.execute("SELECT event_id, valid_to FROM memory_events WHERE event_id = ?", (old_event_id,)).fetchone()
         if not old:
             raise ValueError(f"unknown event_id: {old_event_id}")
+        if old["valid_to"] is not None:
+            raise ValueError(f"event already superseded: {old_event_id}")
+        if new_event_id is not None and new_event_id.strip() == old_event_id:
+            raise ValueError("new_event_id must differ from old_event_id")
         now = _now_iso()
         new_evt = _upsert_event_conn(
             conn,
@@ -729,18 +756,22 @@ def add_prototype_benchmark(
     pid = (proto_id or "").strip()
     if not pid:
         raise ValueError("proto_id must not be empty")
+    clean_score = _ensure_finite_float(score, "score")
+    clean_latency = _ensure_finite_float(latency_ms, "latency_ms") if latency_ms is not None else None
     with _locked_db(root) as conn:
         row = conn.execute("SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)).fetchone()
         if not row:
             raise ValueError(f"unknown conflict_id: {conflict_id}")
+        if row["status"] == "resolved":
+            raise ValueError(f"conflict already resolved: {conflict_id}")
         protos = json.loads(row["prototypes_json"] or "[]")
         entry = {
             "id": pid,
             "label": (label or pid).strip(),
             "owner": (owner or "unknown").strip(),
             "passed": bool(passed),
-            "score": float(score),
-            "latencyMs": float(latency_ms) if latency_ms is not None else None,
+            "score": clean_score,
+            "latencyMs": clean_latency,
             "notes": (notes or "").strip(),
             "recordedAt": _now_iso(),
         }
@@ -793,12 +824,17 @@ def resolve_conflict(
         "chair_override": "chair_override",
         "unanimous_auto": "unanimous_auto",
     }
-    decision_kind = strategy_map.get((strategy or "").strip().lower(), "weighted_chair")
+    strat_key = (strategy or "").strip().lower()
+    if strat_key not in strategy_map:
+        raise ValueError(f"invalid resolution strategy: {strategy!r}")
+    decision_kind = strategy_map[strat_key]
 
     with _locked_db(root) as conn:
         row = conn.execute("SELECT * FROM conflicts WHERE conflict_id = ?", (conflict_id,)).fetchone()
         if not row:
             raise ValueError(f"unknown conflict_id: {conflict_id}")
+        if row["status"] == "resolved":
+            raise ValueError(f"conflict already resolved: {conflict_id}")
         slug = row["topic_slug"]
         uris = [str(u).strip() for u in (evidence_uris or []) if str(u).strip()]
         if not uris:
@@ -1063,12 +1099,25 @@ def record_improvement_idea(
         return _row_to_idea(row)
 
 
+def get_idea(root: Path, idea_id: str) -> dict[str, Any]:
+    clean_id = (idea_id or "").strip()
+    if not clean_id:
+        raise ValueError("idea_id must not be empty")
+    with _locked_db(root) as conn:
+        row = conn.execute("SELECT * FROM improvement_ideas WHERE idea_id = ?", (clean_id,)).fetchone()
+        if not row:
+            raise ValueError(f"unknown idea_id: {clean_id}")
+        return _row_to_idea(row)
+
+
 def promote_idea(root: Path, idea_id: str, promoted_topic_slug: str) -> dict[str, Any]:
     clean_target = validate_slug(promoted_topic_slug)
     with _locked_db(root) as conn:
         row = conn.execute("SELECT * FROM improvement_ideas WHERE idea_id = ?", (idea_id,)).fetchone()
         if not row:
             raise ValueError(f"unknown idea_id: {idea_id}")
+        if row["status"] != "open":
+            raise ValueError(f"idea is not open for promotion: {idea_id} (status={row['status']})")
         conn.execute(
             "UPDATE improvement_ideas SET status = 'promoted', promoted_topic_slug = ? WHERE idea_id = ?",
             (clean_target, idea_id),
@@ -1123,19 +1172,29 @@ def sync_topic_to_memory(root: Path, slug: str) -> dict[str, int]:
                 text = str(action.get("text") or "").strip()
                 uri = f"topic://{clean_slug}/specs/spec_{ver}.md"
                 did = _stable_id("dec-adopt", clean_slug, aid)
-                conn.execute(
+                dec_by_type = str(action.get("decided_by_type") or "human").strip().lower()
+                if dec_by_type not in VALID_ACTOR_TYPES:
+                    dec_by_type = "human"
+                dec_by_id = str(action.get("decided_by_id") or ("consensus" if dec_by_type == "system" else "chair")).strip() or "chair"
+                dec_kind = str(action.get("decision_kind") or ("unanimous_auto" if dec_by_type == "system" else "spec_adopt")).strip().lower()
+                if dec_kind not in VALID_DECISION_KINDS:
+                    dec_kind = "spec_adopt"
+                cur = conn.execute(
                     """
                     INSERT OR IGNORE INTO decisions (
                         decision_id, topic_slug, round_no, decision_kind, decided_by_type,
                         decided_by_id, summary, rationale, adopted_from_actors_json,
                         rejected_alternatives_json, evidence_uris_json, reversible,
                         created_at, valid_to, superseded_by
-                    ) VALUES (?, ?, ?, 'spec_adopt', 'human', 'chair', ?, ?, ?, ?, ?, 1, ?, NULL, NULL)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, NULL, NULL)
                     """,
                     (
                         did,
                         clean_slug,
                         int(journal.get("round") or 1),
+                        dec_kind,
+                        dec_by_type,
+                        dec_by_id,
                         f"Spec {ver} 採用",
                         reason,
                         json.dumps(action.get("response_ids") or [], ensure_ascii=False),
@@ -1144,13 +1203,14 @@ def sync_topic_to_memory(root: Path, slug: str) -> dict[str, int]:
                         at,
                     ),
                 )
-                dec_count += 1
+                if cur.rowcount > 0:
+                    dec_count += 1
                 _upsert_event_conn(
                     conn,
                     topic_slug=clean_slug,
                     event_kind="spec",
-                    actor_type="human",
-                    actor_id="chair",
+                    actor_type=dec_by_type,
+                    actor_id=dec_by_id,
                     title=f"Spec {ver} 採用",
                     content=(text or reason)[:4000],
                     source_uri=uri,
@@ -1288,9 +1348,12 @@ def search_memory(
                         found_rows[row["event_id"]] = row
                 except sqlite3.OperationalError:
                     pass
-            # 日本語部分一致フォールバック・統合
-            like_pat = f"%{q}%"
-            like_where = ["(e.title LIKE ? OR e.content LIKE ? OR e.actor_id LIKE ? OR e.source_uri LIKE ?)", *filters]
+            # 日本語部分一致フォールバック・統合（ワイルドカード文字をエスケープ）
+            like_pat = f"%{_escape_like(q)}%"
+            like_where = [
+                "(e.title LIKE ? ESCAPE '\\' OR e.content LIKE ? ESCAPE '\\' OR e.actor_id LIKE ? ESCAPE '\\' OR e.source_uri LIKE ? ESCAPE '\\')",
+                *filters,
+            ]
             for row in conn.execute(
                 f"SELECT e.* FROM memory_events e WHERE {' AND '.join(like_where)} ORDER BY e.salience DESC, e.ingested_at DESC LIMIT ?",
                 [like_pat, like_pat, like_pat, like_pat, *params, lim],

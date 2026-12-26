@@ -102,3 +102,16 @@ def test_build_relay_packets_injects_targeted_questions(tmp_path: Path) -> None:
     assert "[BLOCKING]" in by_prov["codex"]["instruction"]
     assert "ロック境界は安全か？" in by_prov["codex"]["instruction"]
     assert by_prov["claude"]["questionCount"] == 0
+
+
+def test_consensus_dedups_seat_and_detects_japanese_negation() -> None:
+    dup_ops = [
+        {"seatId": "claude-1", "provider": "claude", "summary": "同意します"},
+        {"seatId": "claude-1", "provider": "claude", "summary": "LGTM 承認"},
+    ]
+    res = consensus.evaluate_round_consensus(dup_ops)
+    assert res["stage"] == "collecting"
+    assert res["autoProceed"] is False
+
+    assert consensus.infer_stance("この方針には同意しません") == "reject"
+    assert consensus.infer_stance("この案には賛成しない") == "reject"

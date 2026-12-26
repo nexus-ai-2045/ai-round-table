@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import math
 import re
 from typing import Any
 
@@ -28,7 +29,7 @@ _IDEA_RE = re.compile(
 
 _AGREE_HINTS = ("賛成", "同意", "問題なし", "承認", "採用可", "異議なし")
 _AGREE_WORD_RE = re.compile(r"\b(?:pass|lgtm|agree)\b", re.IGNORECASE)
-_REJECT_HINTS = ("反対", "不可", "拒否", "危険", "ブロック")
+_REJECT_HINTS = ("反対", "不可", "拒否", "危険", "ブロック", "同意しない", "同意しません", "賛成しない", "賛成しません", "承認しない", "承認しません", "異議あり", "問題あり")
 _REJECT_WORD_RE = re.compile(r"\b(?:ng|reject|block)\b", re.IGNORECASE)
 _ALT_HINTS = ("別案", "代替", "提案", "代わりに", "むしろ")
 _ALT_WORD_RE = re.compile(r"\balternative\b", re.IGNORECASE)
@@ -120,12 +121,19 @@ def evaluate_round_consensus(
     agree_actors: list[str] = []
     dissent_actors: list[str] = []
 
-    for op in opinions or []:
+    # 同一 seatId の重複投稿で全席一致を偽装できないよう、席単位で最新意見に重複排除する
+    dedup_ops: dict[str, dict[str, Any]] = {}
+    for idx, op in enumerate(opinions or []):
         if not isinstance(op, dict):
             continue
         provider = str(op.get("provider") or "").strip().lower()
-        actor = str(op.get("seatId") or provider or "unknown")
-        summary = str(op.get("summary") or op.get("excerpt") or "")
+        actor = str(op.get("seatId") or provider or f"unknown-{idx}").strip()
+        dedup_ops[actor] = op
+
+    unknown_count = 0
+    for actor, op in dedup_ops.items():
+        provider = str(op.get("provider") or "").strip().lower()
+        summary = str(op.get("rawExcerpt") or op.get("summary") or op.get("excerpt") or "")
         stance = infer_stance(summary, str(op.get("stance") or ""))
         weight = get_profile(provider).consensus_weight
         tally[stance] = round(tally.get(stance, 0.0) + weight, 2)
@@ -133,9 +141,11 @@ def evaluate_round_consensus(
             agree_actors.append(actor)
         elif stance in {"concern", "alternative", "reject"}:
             dissent_actors.append(actor)
+        else:
+            unknown_count += 1
 
     blk = max(0, int(open_blocking_questions))
-    total = len(agree_actors) + len(dissent_actors) + int(sum(1 for op in (opinions or []) if isinstance(op, dict) and infer_stance(str(op.get("summary") or op.get("excerpt") or ""), str(op.get("stance") or "")) == "unknown"))
+    total = len(agree_actors) + len(dissent_actors) + unknown_count
 
     # 不変条件: blocking 質問が残っている間は絶対に autoProceed=False
     if blk > 0:
@@ -239,10 +249,20 @@ def rank_prototype_benchmarks(prototypes: list[dict[str, Any]]) -> dict[str, Any
 
     def _sort_key(p: dict[str, Any]) -> tuple[int, float, float, str]:
         passed = 0 if p.get("passed") else 1
-        score = -float(p.get("score") or 0.0)
+        raw_score = p.get("score") if p.get("score") is not None else 0.0
+        if isinstance(raw_score, bool) or not isinstance(raw_score, (int, float)):
+            raise ValueError("prototype score must be a finite number")
+        score_val = float(raw_score)
+        if not math.isfinite(score_val):
+            raise ValueError("prototype score must be finite")
         lat = p.get("latencyMs")
-        latency_key = float(lat) if lat is not None else float("inf")
-        return (passed, score, latency_key, str(p.get("id") or ""))
+        if lat is None:
+            latency_key = float("inf")
+        else:
+            if isinstance(lat, bool) or not isinstance(lat, (int, float)) or not math.isfinite(float(lat)):
+                raise ValueError("prototype latencyMs must be a finite number")
+            latency_key = float(lat)
+        return (passed, -score_val, latency_key, str(p.get("id") or ""))
 
     ranked = sorted(prototypes, key=_sort_key)
     winner = ranked[0]

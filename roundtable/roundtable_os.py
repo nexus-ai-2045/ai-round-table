@@ -154,10 +154,18 @@ def adopt_spec(
     rejected_alternatives: list[str] | None = None,
     constraints: list[str] | None = None,
     sqlew_sync_status: str = "pending",
+    decided_by_type: str = "human",
+    decided_by_id: str = "chair",
+    decision_kind: str = "spec_adopt",
 ) -> dict[str, Any]:
-    """人間裁定を確定し、不変の specs/spec_vN.md と workspace.adopt を原子的記録する。"""
+    """裁定を確定し、不変の specs/spec_vN.md と workspace.adopt を原子的記録する。"""
     if not text.strip() or not reason.strip():
         raise ValueError("text and reason are required for human adoption")
+    clean_by_type = (decided_by_type or "human").strip().lower()
+    if clean_by_type not in ("human", "ai", "system"):
+        raise ValueError(f"invalid decided_by_type: {decided_by_type!r}")
+    clean_by_id = (decided_by_id or "chair").strip() or "chair"
+    clean_dec_kind = (decision_kind or "spec_adopt").strip().lower() or "spec_adopt"
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
         prior_nums: list[int] = []
@@ -181,9 +189,10 @@ def adopt_spec(
         spec_md = (
             f"# Adopted Spec {spec_version} ({slug})\n\n"
             f"- Decision ID: `{action_id}`\n"
+            f"- Decided By: `{clean_by_type}:{clean_by_id}` (`{clean_dec_kind}`)\n"
             f"- Adopted At: `{at}`\n\n"
             f"## 採用仕様\n{text.strip()}\n\n"
-            f"## 人間の採用理由\n{reason.strip()}\n\n"
+            f"## 採用理由\n{reason.strip()}\n\n"
             f"## 却下案\n"
             + ("\n".join(f"- {r}" for r in rejected) if rejected else "- (なし)")
             + "\n\n## 禁止・制約事項\n"
@@ -203,6 +212,9 @@ def adopt_spec(
             "rejected_alternatives": rejected,
             "constraints": cons,
             "sqlew_sync_status": sqlew_sync_status,
+            "decided_by_type": clean_by_type,
+            "decided_by_id": clean_by_id,
+            "decision_kind": clean_dec_kind,
             "at": at,
         }
         journal["human_actions"].append(record)

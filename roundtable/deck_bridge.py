@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import json
+import math
 import os
 import secrets
 import threading
@@ -33,9 +34,11 @@ from .ledger import LedgerError
 from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
 from .memory_db import (
     add_prototype_benchmark,
+    adopt_decision_id,
     answer_targeted_question,
     ask_targeted_question,
     consolidate_memory,
+    get_idea,
     get_topic_memory_bundle,
     list_targeted_questions,
     open_conflict,
@@ -78,6 +81,53 @@ _AEL_REFRESHING: set[str] = set()
 _AEL_CACHE_TTL_S = 60.0
 _ALLOWED_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 _EXCLUDED_DISPATCH_PROVIDERS = frozenset({"chrome"})
+
+
+def _parse_finite_float(
+    payload: dict[str, Any],
+    key: str,
+    *,
+    default: float | None = None,
+    required: bool = False,
+) -> float | None:
+    if key not in payload or payload[key] is None:
+        if required:
+            raise ValueError(f"{key} is required")
+        return default
+    raw = payload[key]
+    if isinstance(raw, bool) or not isinstance(raw, (int, float, str)):
+        raise ValueError(f"{key} must be a finite number")
+    if isinstance(raw, str) and not raw.strip():
+        raise ValueError(f"{key} must be a finite number")
+    try:
+        num = float(raw)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{key} must be a finite number") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{key} must be finite (NaN/Inf not allowed)")
+    return num
+
+
+def _parse_strict_int(
+    payload: dict[str, Any],
+    key: str,
+    *,
+    default: int | None = None,
+    required: bool = False,
+) -> int | None:
+    if key not in payload or payload[key] is None:
+        if required:
+            raise ValueError(f"{key} is required")
+        return default
+    raw = payload[key]
+    if isinstance(raw, bool) or isinstance(raw, float) or not isinstance(raw, (int, str)):
+        raise ValueError(f"{key} must be an integer")
+    if isinstance(raw, str):
+        s = raw.strip()
+        if not s or (s.startswith("-") and not s[1:].isdigit()) or (not s.startswith("-") and not s.isdigit()):
+            raise ValueError(f"{key} must be an integer")
+        return int(s)
+    return int(raw)
 
 
 def _extract_hostname(host_header: str) -> str:
@@ -775,6 +825,8 @@ def make_handler(
                 slug = (qs.get("slug") or [""])[0]
                 try:
                     self._send_json(200, build_topic_detail(root, slug))
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -808,6 +860,8 @@ def make_handler(
                         limit=limit,
                     )
                     self._send_json(200, {"ok": True, **res})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -873,7 +927,7 @@ def make_handler(
                     for item in collected.get("collected") or []:
                         if not isinstance(item, dict):
                             continue
-                        summary_txt = str(item.get("summary") or item.get("excerpt") or "")
+                        summary_txt = str(item.get("rawExcerpt") or item.get("summary") or item.get("excerpt") or "")
                         actor_id = str(item.get("seatId") or item.get("provider") or "seat")
                         provider = str(item.get("provider") or actor_id)
                         signals = extract_structured_signals(summary_txt, from_actor=actor_id, provider=provider)
@@ -1063,6 +1117,9 @@ def make_handler(
                             text=spec_text,
                             reason=res["rationale"],
                             response_ids=res["agreeActors"],
+                            decided_by_type="system",
+                            decided_by_id="consensus",
+                            decision_kind="unanimous_auto",
                         )
                         ver = str(adopt_rec.get("spec_version") or "v1")
                         auto_decision = record_decision(
@@ -1071,11 +1128,12 @@ def make_handler(
                             decision_kind="unanimous_auto",
                             decided_by_type="system",
                             decided_by_id="consensus",
-                            summary=f"全席一致により Spec {ver} を自動採用",
+                            summary=f"Spec {ver} 採用",
                             rationale=res["rationale"],
                             adopted_from_actors=res["agreeActors"],
                             evidence_uris=[f"topic://{clean_slug}/specs/spec_{ver}.md"],
                             reversible=True,
+                            decision_id=adopt_decision_id(clean_slug, str(adopt_rec["id"])),
                         )
                     conflict_card = None
                     if (
@@ -1122,12 +1180,16 @@ def make_handler(
                         positions=payload.get("positions") if isinstance(payload.get("positions"), list) else [],
                     )
                     self._send_json(200, {"ok": True, "conflict": card})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
 
             if self.path == "/api/conflicts/prototype":
                 try:
+                    score_val = _parse_finite_float(payload, "score", default=0.0)
+                    latency_val = _parse_finite_float(payload, "latencyMs", default=None)
                     card = add_prototype_benchmark(
                         root,
                         str(payload.get("conflictId") or ""),
@@ -1135,12 +1197,14 @@ def make_handler(
                         label=str(payload.get("label") or ""),
                         owner=str(payload.get("owner") or "unknown"),
                         passed=bool(payload.get("passed")),
-                        score=float(payload.get("score") or 0.0),
-                        latency_ms=(float(payload["latencyMs"]) if payload.get("latencyMs") is not None else None),
+                        score=float(score_val if score_val is not None else 0.0),
+                        latency_ms=latency_val,
                         notes=str(payload.get("notes") or ""),
                     )
                     ranking = rank_prototype_benchmarks(card["prototypes"]) if card["prototypes"] else None
                     self._send_json(200, {"ok": True, "conflict": card, "ranking": ranking})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -1159,6 +1223,8 @@ def make_handler(
                         adopted_from_actors=(payload.get("adoptedFromActors") if isinstance(payload.get("adoptedFromActors"), list) else None),
                     )
                     self._send_json(200, {"ok": True, **res})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -1176,6 +1242,8 @@ def make_handler(
                         blocking=bool(payload.get("blocking")),
                     )
                     self._send_json(200, {"ok": True, "question": q})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -1191,6 +1259,8 @@ def make_handler(
                         source_uri=(str(payload.get("sourceUri")) if payload.get("sourceUri") else None),
                     )
                     self._send_json(200, {"ok": True, "question": q})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -1198,6 +1268,7 @@ def make_handler(
             if self.path == "/api/ideas/record":
                 try:
                     slug = str(payload.get("topicSlug") or "").strip()
+                    impact = _parse_strict_int(payload, "impactScore", default=3)
                     idea = record_improvement_idea(
                         root,
                         source_topic_slug=slug,
@@ -1206,9 +1277,11 @@ def make_handler(
                         provider=str(payload.get("provider") or ""),
                         title=str(payload.get("title") or ""),
                         detail=str(payload.get("detail") or ""),
-                        impact_score=int(payload.get("impactScore") or 3),
+                        impact_score=int(impact if impact is not None else 3),
                     )
                     self._send_json(200, {"ok": True, "idea": idea})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return
@@ -1220,12 +1293,19 @@ def make_handler(
                     new_title = str(payload.get("newTopicTitle") or new_slug).strip()
                     raw_repos = payload.get("repos")
                     raw_providers = payload.get("providers")
+                    if raw_repos is not None and not isinstance(raw_repos, list):
+                        raise ValueError("repos must be a list")
+                    if raw_providers is not None and not isinstance(raw_providers, list):
+                        raise ValueError("providers must be a list")
+                    existing_idea = get_idea(root, idea_id)
+                    if existing_idea["status"] != "open":
+                        raise ValueError(f"idea is not open for promotion: {idea_id} (status={existing_idea['status']})")
                     created = create_topic_workspace(
                         root,
                         slug=new_slug,
                         title=new_title,
-                        repos=raw_repos if isinstance(raw_repos, list) else [root.name],
-                        providers=[str(p) for p in raw_providers] if isinstance(raw_providers, list) else ["antigravity", "claude", "codex", "grok"],
+                        repos=raw_repos if raw_repos is not None else [root.name],
+                        providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
                     )
                     promoted = promote_idea(root, idea_id, new_slug)
                     sync_topic_to_memory(root, new_slug)
@@ -1240,6 +1320,8 @@ def make_handler(
                 try:
                     res = consolidate_memory(root)
                     self._send_json(200, {"ok": True, **res})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:
                     self._send_json(400, {"ok": False, "message": str(exc)})
                 return

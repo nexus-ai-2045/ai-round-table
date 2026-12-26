@@ -335,6 +335,7 @@ def extract_latest_assistant_response(
         "threadRef": target_id,
         "title": parsed["title"],
         "summary": _clean_text(raw_text, max_len=220),
+        "rawExcerpt": raw_text[:4000],
         "keyPoints": _extract_key_points(raw_text, limit=3),
         "updatedAt": parsed["updatedAt"],
         "responseSha256": hashlib.sha256(raw_text.encode("utf-8")).hexdigest(),
