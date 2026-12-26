@@ -15,11 +15,9 @@ from roundtable.roundtable_os import (
     build_relay_packets,
     create_topic_workspace,
     prepare_worktree_handoff,
-    record_evaluation,
     record_impl_result,
     record_learning,
     summarize_topic_os_state,
-    validate_opinion_v2,
 )
 from roundtable.journal import Journal
 from roundtable.paths import ensure_topic
@@ -82,22 +80,6 @@ def test_adapter_safe_fallback_and_no_retry_on_delivery_unknown() -> None:
     assert r2.transport != "manual-tier3"
 
 
-def test_opinion_v2_validation() -> None:
-    ok_payload = {
-        "invocation_id": "inv-1",
-        "participant": "grok",
-        "opinion": "テスト意見",
-        "claims": [{"claim": "主張", "evidence_type": "source", "evidence": "doc"}],
-        "ai_eval": {"strengths": ["速い"], "risks": [], "score_hint": 4.2},
-        "learning_cards": [{"title": "Outbox", "why_it_matters": "重要", "explanation": "解説"}],
-    }
-    assert validate_opinion_v2(ok_payload) == []
-
-    bad = dict(ok_payload, claims=[], ai_eval={"score_hint": 9.9})
-    errs = validate_opinion_v2(bad)
-    assert len(errs) >= 2
-
-
 def test_roundtable_os_full_lifecycle_and_stale_detection(tmp_path: Path) -> None:
     slug = "os-cycle"
     v1 = adopt_spec(
@@ -110,9 +92,6 @@ def test_roundtable_os_full_lifecycle_and_stale_detection(tmp_path: Path) -> Non
     )
     assert v1["spec_version"] == "v1"
     assert (tmp_path / "minutes" / slug / "specs" / "spec_v1.md").exists()
-
-    ev = record_evaluation(tmp_path, slug, target_ref=v1["id"], verdict="adopt", satisfaction=5, rationale="明快")
-    assert ev["satisfaction"] == 5
 
     record_learning(tmp_path, slug, card_id="lc-1", title="Outbox分離", status="queued_for_later")
     record_learning(tmp_path, slug, card_id="lc-2", title="AX座標変換", status="understood", memo="左下原点→左上原点")

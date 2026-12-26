@@ -202,35 +202,3 @@ def get_profile(provider: str) -> AIProviderProfile:
 
 def list_profiles() -> list[dict[str, Any]]:
     return [profile.to_dict() for profile in DEFAULT_AI_PROFILES.values()]
-
-
-def recommend_assignments(available_providers: list[str], task_kind: str) -> list[dict[str, str]]:
-    """利用可能なプロバイダ集合からタスク種別に合う担当順を返す。"""
-    role = (task_kind or "design").strip().lower()
-    seen: set[str] = set()
-    scored: list[tuple[int, float, int, AIProviderProfile]] = []
-    for idx, raw in enumerate(available_providers):
-        key = (raw or "").strip().lower()
-        if not key or key in seen:
-            continue
-        seen.add(key)
-        profile = get_profile(key)
-        try:
-            role_rank = profile.preferred_roles.index(role)
-            matched = 0
-        except ValueError:
-            role_rank = len(profile.preferred_roles)
-            matched = 1
-        scored.append((matched, -profile.consensus_weight, role_rank, profile))
-
-    scored.sort(key=lambda item: (item[0], item[2], item[1], item[3].provider))
-    return [
-        {
-            "provider": p.provider,
-            "displayName": p.display_name,
-            "shortBadge": p.short_badge,
-            "fit": "primary" if matched == 0 and rank == 0 else ("secondary" if matched == 0 else "support"),
-            "reason": f"{p.short_badge}: {p.strengths[0]}",
-        }
-        for matched, _neg_w, rank, p in scored
-    ]

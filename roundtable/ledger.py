@@ -16,6 +16,8 @@ lock (排他) はここでは扱わない。並行 dispatch の journal 消失�
 """
 from __future__ import annotations
 
+import os
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -68,6 +70,34 @@ def _git_locked(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     return r
 
 
+def _plain_root(path: Path) -> Path | None:
+    """通常の repo の最上位を git を起動せずに求める。判断できない形なら None。
+
+    保存のたびに `rev-parse` を起動すると、それだけでロック保持時間の大半になる。
+    linked worktree / submodule (.git がファイル)、GIT_* 環境変数、core.worktree・
+    bare・include のある設定は git に判断を任せる。キャッシュはしない — 実行中に
+    repo が消えた場合も毎回気づけるようにするため。
+    """
+    if not path.is_dir() or ".git" in path.parts or any(
+        k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")
+    ):
+        return None
+    for d in (path, *path.parents):
+        g = d / ".git"
+        if not os.path.lexists(g):
+            continue
+        try:
+            config = (g / "config").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
+        if not all((g / n).is_dir() for n in ("objects", "refs")) or not (g / "HEAD").is_file():
+            return None
+        if re.search(r"worktree|include|bare(?!\s*=\s*false\b)", config, re.I):
+            return None
+        return d
+    return None
+
+
 def work_tree_root(path: Path) -> Path | None:
     """`path` を含む git work tree の最上位。無ければ None。
 
@@ -84,7 +114,11 @@ def work_tree_root(path: Path) -> Path | None:
     **既存 repo を別の場所と誤認する**。
     入口と出口を同じ正規形に揃えることでしか防げない。
     """
-    r = _git(Path(path).resolve(), "rev-parse", "--show-toplevel")
+    path = Path(path).resolve()
+    plain = _plain_root(path)
+    if plain is not None:
+        return plain
+    r = _git(path, "rev-parse", "--show-toplevel")
     if r.returncode != 0:
         return None
     return Path(r.stdout.strip()).resolve()

@@ -15,6 +15,7 @@ import secrets
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -181,6 +182,18 @@ def _parse_strict_int(
     return int(raw)
 
 
+def _topic_members(payload: dict[str, Any], default_repo: str) -> tuple[list[Any], list[str]]:
+    repos, providers = payload.get("repos"), payload.get("providers")
+    if repos is not None and not isinstance(repos, list):
+        raise ValueError("repos must be a list")
+    if providers is not None and not isinstance(providers, list):
+        raise ValueError("providers must be a list")
+    return (
+        repos if repos is not None else [default_repo],
+        [str(p) for p in providers] if providers is not None else ["antigravity", "claude", "codex", "grok"],
+    )
+
+
 def _extract_hostname(host_header: str) -> str:
     raw = (host_header or "").strip()
     if not raw:
@@ -197,70 +210,48 @@ def _normalize_single_ael_result(res: dict[str, Any]) -> dict[str, Any]:
     return res
 
 
-def _get_cached_ael_status(root: Path) -> dict[str, Any]:
-    """/api/state をブロックしないよう .ael/ 未構成は即返却し、更新中も直前の有効値を維持する。"""
-    if not (root / ".ael").exists():
-        return {"status": "not_configured", "detail": ".ael/ 未構成", "repos": []}
-    key = str(root.resolve())
-    now = time.monotonic()
+def _cached_ael(key: str, check: Callable[[], dict[str, Any]]) -> dict[str, Any]:
+    """TTL 切れなら裏で検査し、終わるまでは直前の有効値を返す (/api/state を待たせない)。"""
     with _AEL_CACHE_LOCK:
         cached = _AEL_CACHE.get(key)
-        if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
-            return cached[1]
-        if key in _AEL_REFRESHING:
-            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
-        _AEL_REFRESHING.add(key)
+        fresh = cached is not None and (time.monotonic() - cached[0]) < _AEL_CACHE_TTL_S
+        start = not fresh and key not in _AEL_REFRESHING
+        if start:
+            _AEL_REFRESHING.add(key)
 
     def _runner() -> None:
         try:
-            raw = check_ael_spec(root)
-            res = _normalize_single_ael_result(raw)
+            res = check()
         except Exception as exc:  # pragma: no cover - defensive guard
-            res = {"status": "error", "detail": str(exc)}
+            res = {"status": "error", "detail": str(exc), "repos": []}
         with _AEL_CACHE_LOCK:
             _AEL_CACHE[key] = (time.monotonic(), res)
             _AEL_REFRESHING.discard(key)
 
-    threading.Thread(target=_runner, daemon=True).start()
+    if start:
+        threading.Thread(target=_runner, daemon=True).start()
     return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
 
 
+def _get_cached_ael_status(root: Path) -> dict[str, Any]:
+    if not (root / ".ael").exists():
+        return {"status": "not_configured", "detail": ".ael/ 未構成", "repos": []}
+    return _cached_ael(str(root.resolve()), lambda: _normalize_single_ael_result(check_ael_spec(root)))
+
+
 def _get_cached_multi_ael_status(root: Path, repo_specs: list[dict[str, Any]]) -> dict[str, Any]:
-    """対象リポ群の .ael/ を非同期 TTL キャッシュ付きで並列検査する。
+    """対象リポ群の .ael/ を並列検査する。
 
     混在構成（path あり＋path=None）でも全件を check_multi_repo_ael に渡し、
     未設定リポを落とさず厳格に incomplete を返す。
     """
-    has_any_path = any(
-        isinstance(s.get("path"), str) and s["path"].strip()
-        for s in repo_specs
-    )
-    if not has_any_path:
+    if not any(isinstance(s.get("path"), str) and s["path"].strip() for s in repo_specs):
         return _get_cached_ael_status(root)
     cache_key = "multi:" + json.dumps(
         sorted((str(s.get("name") or ""), str(s.get("path") or "")) for s in repo_specs),
         ensure_ascii=False,
     )
-    now = time.monotonic()
-    with _AEL_CACHE_LOCK:
-        cached = _AEL_CACHE.get(cache_key)
-        if cached and (now - cached[0]) < _AEL_CACHE_TTL_S:
-            return cached[1]
-        if cache_key in _AEL_REFRESHING:
-            return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
-        _AEL_REFRESHING.add(cache_key)
-
-    def _runner() -> None:
-        try:
-            res = check_multi_repo_ael(repo_specs)
-        except Exception as exc:  # pragma: no cover - defensive guard
-            res = {"status": "error", "detail": str(exc), "repos": []}
-        with _AEL_CACHE_LOCK:
-            _AEL_CACHE[cache_key] = (time.monotonic(), res)
-            _AEL_REFRESHING.discard(cache_key)
-
-    threading.Thread(target=_runner, daemon=True).start()
-    return cached[1] if cached else {"status": "checking", "detail": "非同期検査中", "repos": []}
+    return _cached_ael(cache_key, lambda: check_multi_repo_ael(repo_specs))
 
 
 def _read_collected_opinions(tdir: Path) -> tuple[dict[str, dict[str, Any]], list[str]]:
@@ -295,6 +286,41 @@ def _map_state(raw_state: str) -> str:
     return "idle"
 
 
+_EXPORT_CACHE: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+
+
+def _topic_signature(tdir: Path) -> tuple[Any, ...]:
+    """export_topic が読む全ファイルの識別情報。symlink への差し替えも変化として出る。"""
+    entries: list[Any] = []
+    deliveries = tdir / "deliveries"
+    names = sorted(os.listdir(deliveries)) if deliveries.is_dir() else []
+    for path in (tdir, tdir / "seats.json", tdir / "journal.json", tdir / "minutes.md",
+                 deliveries, *(deliveries / n for n in names)):
+        try:
+            st = path.lstat()
+        except FileNotFoundError:
+            entries.append(None)
+            continue
+        entries.append((path.name, st.st_mode, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
+    return tuple(entries)
+
+
+def _export_if_changed(root: Path, slug: str) -> dict[str, Any]:
+    """前回検証済みの内容からファイルが変わっていなければ使い回す (15 秒ごとの再読取を省く)。"""
+    tdir = root / "minutes" / slug
+    try:
+        signature = _topic_signature(tdir)
+    except OSError:
+        return export_topic(root, slug)
+    cached = _EXPORT_CACHE.get(tdir)
+    if cached and cached[0] == signature:
+        return cached[1]
+    exported = export_topic(root, slug)
+    if exported.get("status") == "available":
+        _EXPORT_CACHE[tdir] = (signature, exported)
+    return exported
+
+
 def build_deck_state(
     root: Path,
     active_slug: str | None = None,
@@ -308,7 +334,7 @@ def build_deck_state(
     if minutes_root.is_dir():
         slugs = sorted(p.name for p in minutes_root.iterdir() if p.is_dir())
         for slug in slugs:
-            exported = export_topic(root, slug)
+            exported = _export_if_changed(root, slug)
             if exported.get("status") != "available":
                 continue
 
@@ -949,491 +975,409 @@ def make_handler(
                 return
             self._send_json(404, {"ok": False, "message": "not found"})
 
+        def _guarded(self, action: Callable[[], None], *, value_error_is_400: bool = True) -> None:
+            """台帳・ロック競合は 409、入力不正は 400 に揃える。
+
+            /api/dispatch は送信後に ValueError が出ても「400 = 未送信」と読まれないよう素通しする。
+            """
+            try:
+                action()
+            except (LedgerError, LockTimeout) as exc:
+                self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
+            except ValueError as exc:
+                if not value_error_is_400:
+                    raise
+                self._send_json(400, {"ok": False, "message": str(exc)})
+
         def do_POST(self) -> None:
             if not self._check_request_security(require_auth=True, require_json=True):
                 return
             payload = self._read_json_body()
             if payload is None:
                 return
+            self._guarded(lambda: self._route_post(payload), value_error_is_400=self.path != "/api/dispatch")
 
+        def _route_post(self, payload: dict[str, Any]) -> None:
             if self.path == "/api/topics":
-                try:
-                    raw_repos = payload.get("repos")
-                    raw_providers = payload.get("providers")
-                    if raw_repos is not None and not isinstance(raw_repos, list):
-                        raise ValueError("repos must be a list")
-                    if raw_providers is not None and not isinstance(raw_providers, list):
-                        raise ValueError("providers must be a list")
-                    created = create_topic_workspace(
-                        root,
-                        slug=str(payload.get("slug") or ""),
-                        title=str(payload.get("title") or ""),
-                        repos=raw_repos if raw_repos is not None else [root.name],
-                        providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
-                    )
-                    self._send_json(200, {"ok": True, "topic": created})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                repos, providers = _topic_members(payload, root.name)
+                created = create_topic_workspace(
+                    root,
+                    slug=str(payload.get("slug") or ""),
+                    title=str(payload.get("title") or ""),
+                    repos=repos,
+                    providers=providers,
+                )
+                self._send_json(200, {"ok": True, "topic": created})
                 return
 
             if self.path == "/api/bind-seat":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    res = bind_seat_session(
-                        root,
-                        slug,
-                        seat_id=(str(payload.get("seatId")) if payload.get("seatId") else None),
-                        provider=(str(payload.get("provider")) if payload.get("provider") else None),
-                        thread_ref=str(payload.get("threadRef") or ""),
-                        window_hint=(str(payload.get("windowHint")) if payload.get("windowHint") else None),
-                        display_title=(str(payload.get("title")) if payload.get("title") else None),
-                    )
-                    self._send_json(200, {"ok": True, "binding": res})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                res = bind_seat_session(
+                    root,
+                    slug,
+                    seat_id=(str(payload.get("seatId")) if payload.get("seatId") else None),
+                    provider=(str(payload.get("provider")) if payload.get("provider") else None),
+                    thread_ref=str(payload.get("threadRef") or ""),
+                    window_hint=(str(payload.get("windowHint")) if payload.get("windowHint") else None),
+                    display_title=(str(payload.get("title")) if payload.get("title") else None),
+                )
+                self._send_json(200, {"ok": True, "binding": res})
                 return
 
             if self.path == "/api/collect":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    collected = collect_topic_responses(root, slug)
-                    extracted_questions = 0
-                    extracted_ideas = 0
-                    for item in collected.get("collected") or []:
-                        if not isinstance(item, dict):
-                            continue
-                        summary_txt = str(item.get("rawExcerpt") or item.get("summary") or item.get("excerpt") or "")
-                        actor_id = str(item.get("seatId") or item.get("provider") or "seat")
-                        provider = str(item.get("provider") or actor_id)
-                        signals = extract_structured_signals(summary_txt, from_actor=actor_id, provider=provider)
-                        for q in signals["questions"]:
-                            ask_targeted_question(
-                                root,
-                                topic_slug=slug,
-                                from_actor_type="ai",
-                                from_actor_id=q["fromActorId"],
-                                to_actor_id=q["toActorId"],
-                                question_text=q["questionText"],
-                                blocking=bool(q["blocking"]),
-                            )
-                            extracted_questions += 1
-                        for idea in signals["ideas"]:
-                            record_improvement_idea(
-                                root,
-                                source_topic_slug=slug,
-                                actor_type="ai",
-                                actor_id=idea["actorId"],
-                                provider=idea["provider"],
-                                title=idea["title"],
-                                detail=idea["detail"],
-                                impact_score=int(idea["impactScore"]),
-                            )
-                            extracted_ideas += 1
-                    sync_topic_to_memory(root, slug)
-                    self._send_json(200, {
-                        "ok": True,
-                        **collected,
-                        "extractedQuestions": extracted_questions,
-                        "extractedIdeas": extracted_ideas,
-                    })
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                collected = collect_topic_responses(root, slug)
+                extracted_questions = 0
+                extracted_ideas = 0
+                for item in collected.get("collected") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    summary_txt = str(item.get("rawExcerpt") or item.get("summary") or item.get("excerpt") or "")
+                    actor_id = str(item.get("seatId") or item.get("provider") or "seat")
+                    provider = str(item.get("provider") or actor_id)
+                    signals = extract_structured_signals(summary_txt, from_actor=actor_id, provider=provider)
+                    for q in signals["questions"]:
+                        ask_targeted_question(
+                            root,
+                            topic_slug=slug,
+                            from_actor_type="ai",
+                            from_actor_id=q["fromActorId"],
+                            to_actor_id=q["toActorId"],
+                            question_text=q["questionText"],
+                            blocking=bool(q["blocking"]),
+                        )
+                        extracted_questions += 1
+                    for idea in signals["ideas"]:
+                        record_improvement_idea(
+                            root,
+                            source_topic_slug=slug,
+                            actor_type="ai",
+                            actor_id=idea["actorId"],
+                            provider=idea["provider"],
+                            title=idea["title"],
+                            detail=idea["detail"],
+                            impact_score=int(idea["impactScore"]),
+                        )
+                        extracted_ideas += 1
+                sync_topic_to_memory(root, slug)
+                self._send_json(200, {
+                    "ok": True,
+                    **collected,
+                    "extractedQuestions": extracted_questions,
+                    "extractedIdeas": extracted_ideas,
+                })
                 return
 
             if self.path == "/api/relay-round":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    raw_providers = payload.get("providers")
-                    raw_quotes = payload.get("quotedOpinions")
-                    if raw_providers is not None and not isinstance(raw_providers, list):
-                        raise ValueError("providers must be a list")
-                    if raw_quotes is not None and not isinstance(raw_quotes, list):
-                        raise ValueError("quotedOpinions must be a list")
-                    open_qs = list_targeted_questions(root, topic_slug=slug, status="open")
-                    relayed = build_relay_packets(
-                        root,
-                        slug,
-                        focus_prompt=str(payload.get("focusPrompt") or ""),
-                        target_providers=[str(p) for p in (raw_providers or [])],
-                        quoted_opinions=raw_quotes or [],
-                        open_questions=open_qs,
-                    )
-                    sync_topic_to_memory(root, slug)
-                    self._send_json(200, {"ok": True, "relay": relayed})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                raw_providers = payload.get("providers")
+                raw_quotes = payload.get("quotedOpinions")
+                if raw_providers is not None and not isinstance(raw_providers, list):
+                    raise ValueError("providers must be a list")
+                if raw_quotes is not None and not isinstance(raw_quotes, list):
+                    raise ValueError("quotedOpinions must be a list")
+                open_qs = list_targeted_questions(root, topic_slug=slug, status="open")
+                relayed = build_relay_packets(
+                    root,
+                    slug,
+                    focus_prompt=str(payload.get("focusPrompt") or ""),
+                    target_providers=[str(p) for p in (raw_providers or [])],
+                    quoted_opinions=raw_quotes or [],
+                    open_questions=open_qs,
+                )
+                sync_topic_to_memory(root, slug)
+                self._send_json(200, {"ok": True, "relay": relayed})
                 return
 
             if self.path == "/api/dispatch":
-                try:
-                    result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
-                    status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
-                    self._send_json(status_code, result)
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
+                result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
+                status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
+                self._send_json(status_code, result)
                 return
 
             if self.path == "/api/adopt":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    record = adopt_spec(
-                        root,
-                        slug,
-                        text=str(payload.get("text") or ""),
-                        reason=str(payload.get("reason") or ""),
-                        response_ids=payload.get("responseIds") or [],
-                        rejected_alternatives=payload.get("rejectedAlternatives") or [],
-                        constraints=payload.get("constraints") or [],
-                    )
-                    sync_res = sqlew.sync_decision(record)
-                    repo_specs: list[dict[str, Any]] = []
-                    jp = topic_dir(root, validate_slug(slug)) / "journal.json"
-                    if jp.exists():
-                        try:
-                            loaded_j = json.loads(jp.read_text(encoding="utf-8"))
-                            if isinstance(loaded_j, dict) and isinstance(loaded_j.get("repo_specs"), list):
-                                repo_specs = [s for s in loaded_j["repo_specs"] if isinstance(s, dict)]
-                        except (OSError, ValueError):
-                            repo_specs = []
-                    has_any_path = any(isinstance(s.get("path"), str) and s["path"].strip() for s in repo_specs)
-                    ael_res = (
-                        check_multi_repo_ael(repo_specs)
-                        if has_any_path
-                        else _normalize_single_ael_result(check_ael_spec(root))
-                    )
-                    sync_topic_to_memory(root, slug)
-                    self._send_json(200, {
-                        "ok": True,
-                        "decision": record,
-                        "sqlew": sync_res,
-                        "ael": ael_res,
-                    })
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                record = adopt_spec(
+                    root,
+                    slug,
+                    text=str(payload.get("text") or ""),
+                    reason=str(payload.get("reason") or ""),
+                    response_ids=payload.get("responseIds") or [],
+                    rejected_alternatives=payload.get("rejectedAlternatives") or [],
+                    constraints=payload.get("constraints") or [],
+                )
+                sync_res = sqlew.sync_decision(record)
+                repo_specs: list[dict[str, Any]] = []
+                jp = topic_dir(root, validate_slug(slug)) / "journal.json"
+                if jp.exists():
+                    try:
+                        loaded_j = json.loads(jp.read_text(encoding="utf-8"))
+                        if isinstance(loaded_j, dict) and isinstance(loaded_j.get("repo_specs"), list):
+                            repo_specs = [s for s in loaded_j["repo_specs"] if isinstance(s, dict)]
+                    except (OSError, ValueError):
+                        repo_specs = []
+                has_any_path = any(isinstance(s.get("path"), str) and s["path"].strip() for s in repo_specs)
+                ael_res = (
+                    check_multi_repo_ael(repo_specs)
+                    if has_any_path
+                    else _normalize_single_ael_result(check_ael_spec(root))
+                )
+                sync_topic_to_memory(root, slug)
+                self._send_json(200, {
+                    "ok": True,
+                    "decision": record,
+                    "sqlew": sync_res,
+                    "ael": ael_res,
+                })
                 return
 
             if self.path == "/api/learn":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    rec = record_learning(
-                        root,
-                        slug,
-                        card_id=str(payload.get("cardId") or ""),
-                        title=str(payload.get("title") or ""),
-                        status=str(payload.get("status") or ""),
-                        memo=str(payload.get("memo") or ""),
-                    )
-                    sync_topic_to_memory(root, slug)
-                    self._send_json(200, {"ok": True, "learning": rec})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                rec = record_learning(
+                    root,
+                    slug,
+                    card_id=str(payload.get("cardId") or ""),
+                    title=str(payload.get("title") or ""),
+                    status=str(payload.get("status") or ""),
+                    memo=str(payload.get("memo") or ""),
+                )
+                sync_topic_to_memory(root, slug)
+                self._send_json(200, {"ok": True, "learning": rec})
                 return
 
             if self.path == "/api/handoff-impl":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    clean_slug = validate_slug(slug)
-                    rec = prepare_worktree_handoff(
-                        root,
-                        clean_slug,
-                        target_repo=str(payload.get("targetRepo") or root.name),
-                        worktree_branch=str(payload.get("worktreeBranch") or f"feat/{clean_slug}"),
-                        provider=str(payload.get("provider") or "codex"),
-                        allowed_scope=str(payload.get("allowedScope") or "**"),
-                        acceptance_criteria=payload.get("acceptanceCriteria") or [],
-                    )
-                    spec_ver = str(rec.get("spec_version") or "")
-                    spec_md = ""
-                    if spec_ver:
-                        sp = topic_dir(root, clean_slug) / "specs" / f"spec_{spec_ver}.md"
-                        if sp.is_file():
-                            spec_md = sp.read_text(encoding="utf-8")
-                    handoff_prompt = _build_handoff_prompt(clean_slug, rec, spec_md)
-                    sync_topic_to_memory(root, clean_slug)
-                    self._send_json(200, {"ok": True, "handoff": rec, "handoffPrompt": handoff_prompt})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                clean_slug = validate_slug(slug)
+                rec = prepare_worktree_handoff(
+                    root,
+                    clean_slug,
+                    target_repo=str(payload.get("targetRepo") or root.name),
+                    worktree_branch=str(payload.get("worktreeBranch") or f"feat/{clean_slug}"),
+                    provider=str(payload.get("provider") or "codex"),
+                    allowed_scope=str(payload.get("allowedScope") or "**"),
+                    acceptance_criteria=payload.get("acceptanceCriteria") or [],
+                )
+                spec_ver = str(rec.get("spec_version") or "")
+                spec_md = ""
+                if spec_ver:
+                    sp = topic_dir(root, clean_slug) / "specs" / f"spec_{spec_ver}.md"
+                    if sp.is_file():
+                        spec_md = sp.read_text(encoding="utf-8")
+                handoff_prompt = _build_handoff_prompt(clean_slug, rec, spec_md)
+                sync_topic_to_memory(root, clean_slug)
+                self._send_json(200, {"ok": True, "handoff": rec, "handoffPrompt": handoff_prompt})
                 return
 
             if self.path == "/api/impl-result":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    clean_slug = validate_slug(slug)
-                    summary_txt = str(payload.get("summary") or "").strip()
-                    if not summary_txt:
-                        raise ValueError("summary is required")
-                    rec = record_impl_result(
-                        root,
-                        clean_slug,
-                        handoff_id=str(payload.get("handoffId") or "").strip(),
-                        summary=summary_txt,
-                        evidence=str(payload.get("evidence") or "").strip(),
-                        commit_sha=str(payload.get("commitSha") or "").strip(),
-                    )
-                    sync_topic_to_memory(root, clean_slug)
-                    self._send_json(200, {"ok": True, "result": rec})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                clean_slug = validate_slug(slug)
+                summary_txt = str(payload.get("summary") or "").strip()
+                if not summary_txt:
+                    raise ValueError("summary is required")
+                rec = record_impl_result(
+                    root,
+                    clean_slug,
+                    handoff_id=str(payload.get("handoffId") or "").strip(),
+                    summary=summary_txt,
+                    evidence=str(payload.get("evidence") or "").strip(),
+                    commit_sha=str(payload.get("commitSha") or "").strip(),
+                )
+                sync_topic_to_memory(root, clean_slug)
+                self._send_json(200, {"ok": True, "result": rec})
                 return
 
             if self.path == "/api/consensus/evaluate":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    clean_slug = validate_slug(slug)
-                    tdir = topic_dir(root, clean_slug)
-                    raw_ops = payload.get("opinions")
-                    if raw_ops is None:
-                        by_seat, _diffs = _read_collected_opinions(tdir)
-                        ops = list(by_seat.values())
-                    elif isinstance(raw_ops, list):
-                        ops = [o for o in raw_ops if isinstance(o, dict)]
-                    else:
-                        raise ValueError("opinions must be a list")
-                    open_qs = list_targeted_questions(root, topic_slug=clean_slug, status="open")
-                    open_blocking = sum(1 for q in open_qs if q.get("blocking"))
-                    res = evaluate_round_consensus(
-                        ops,
-                        open_blocking_questions=open_blocking,
-                        conflict_kind_hint=(str(payload.get("conflictKind")) if payload.get("conflictKind") else None),
+                slug = str(payload.get("topicSlug") or "").strip()
+                clean_slug = validate_slug(slug)
+                tdir = topic_dir(root, clean_slug)
+                raw_ops = payload.get("opinions")
+                if raw_ops is None:
+                    by_seat, _diffs = _read_collected_opinions(tdir)
+                    ops = list(by_seat.values())
+                elif isinstance(raw_ops, list):
+                    ops = [o for o in raw_ops if isinstance(o, dict)]
+                else:
+                    raise ValueError("opinions must be a list")
+                open_qs = list_targeted_questions(root, topic_slug=clean_slug, status="open")
+                open_blocking = sum(1 for q in open_qs if q.get("blocking"))
+                res = evaluate_round_consensus(
+                    ops,
+                    open_blocking_questions=open_blocking,
+                    conflict_kind_hint=(str(payload.get("conflictKind")) if payload.get("conflictKind") else None),
+                )
+                auto_decision = None
+                if res["autoProceed"] and bool(payload.get("allowAutoAdopt")):
+                    spec_text = str(payload.get("specText") or "").strip()
+                    if not spec_text:
+                        spec_text = "\n".join(
+                            f"- [{op.get('provider', op.get('seatId', 'seat'))}] {str(op.get('summary') or '').strip()}"
+                            for op in ops
+                            if str(op.get("summary") or "").strip()
+                        ) or f"{clean_slug}: 全席一致による自動採用"
+                    adopt_rec = adopt_spec(
+                        root,
+                        clean_slug,
+                        text=spec_text,
+                        reason=res["rationale"],
+                        response_ids=res["agreeActors"],
+                        decided_by_type="system",
+                        decided_by_id="consensus",
+                        decision_kind="unanimous_auto",
                     )
-                    auto_decision = None
-                    if res["autoProceed"] and bool(payload.get("allowAutoAdopt")):
-                        spec_text = str(payload.get("specText") or "").strip()
-                        if not spec_text:
-                            spec_text = "\n".join(
-                                f"- [{op.get('provider', op.get('seatId', 'seat'))}] {str(op.get('summary') or '').strip()}"
-                                for op in ops
-                                if str(op.get("summary") or "").strip()
-                            ) or f"{clean_slug}: 全席一致による自動採用"
-                        adopt_rec = adopt_spec(
-                            root,
-                            clean_slug,
-                            text=spec_text,
-                            reason=res["rationale"],
-                            response_ids=res["agreeActors"],
-                            decided_by_type="system",
-                            decided_by_id="consensus",
-                            decision_kind="unanimous_auto",
-                        )
-                        ver = str(adopt_rec.get("spec_version") or "v1")
-                        auto_decision = record_decision(
-                            root,
-                            topic_slug=clean_slug,
-                            decision_kind="unanimous_auto",
-                            decided_by_type="system",
-                            decided_by_id="consensus",
-                            summary=f"Spec {ver} 採用",
-                            rationale=res["rationale"],
-                            adopted_from_actors=res["agreeActors"],
-                            evidence_uris=[f"topic://{clean_slug}/specs/spec_{ver}.md"],
-                            reversible=True,
-                            decision_id=adopt_decision_id(clean_slug, str(adopt_rec["id"])),
-                        )
-                    conflict_card = None
-                    if (
-                        not res["autoProceed"]
-                        and bool(payload.get("openConflict"))
-                        and res["stage"] in {"empirical_tiebreak", "prototype_arena", "chair_escalation"}
-                    ):
-                        kind_map = {
-                            "empirical_tiebreak": "empirical",
-                            "prototype_arena": "design",
-                            "chair_escalation": str(payload.get("conflictKind") or "preference"),
-                        }
-                        ckind = kind_map[res["stage"]]
-                        if ckind not in {"empirical", "design", "preference", "irreversible"}:
-                            ckind = "preference"
-                        conflict_card = open_conflict(
-                            root,
-                            topic_slug=clean_slug,
-                            title=str(payload.get("conflictTitle") or f"{clean_slug} 合議対立"),
-                            conflict_kind=ckind,
-                            positions=ops,
-                        )
-                    self._send_json(200, {
-                        "ok": True,
-                        "consensus": res,
-                        "autoDecision": auto_decision,
-                        "conflict": conflict_card,
-                        "statechartMermaid": render_statechart_mermaid(res["stage"]),
-                    })
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                    ver = str(adopt_rec.get("spec_version") or "v1")
+                    auto_decision = record_decision(
+                        root,
+                        topic_slug=clean_slug,
+                        decision_kind="unanimous_auto",
+                        decided_by_type="system",
+                        decided_by_id="consensus",
+                        summary=f"Spec {ver} 採用",
+                        rationale=res["rationale"],
+                        adopted_from_actors=res["agreeActors"],
+                        evidence_uris=[f"topic://{clean_slug}/specs/spec_{ver}.md"],
+                        reversible=True,
+                        decision_id=adopt_decision_id(clean_slug, str(adopt_rec["id"])),
+                    )
+                conflict_card = None
+                if (
+                    not res["autoProceed"]
+                    and bool(payload.get("openConflict"))
+                    and res["stage"] in {"empirical_tiebreak", "prototype_arena", "chair_escalation"}
+                ):
+                    kind_map = {
+                        "empirical_tiebreak": "empirical",
+                        "prototype_arena": "design",
+                        "chair_escalation": str(payload.get("conflictKind") or "preference"),
+                    }
+                    ckind = kind_map[res["stage"]]
+                    if ckind not in {"empirical", "design", "preference", "irreversible"}:
+                        ckind = "preference"
+                    conflict_card = open_conflict(
+                        root,
+                        topic_slug=clean_slug,
+                        title=str(payload.get("conflictTitle") or f"{clean_slug} 合議対立"),
+                        conflict_kind=ckind,
+                        positions=ops,
+                    )
+                self._send_json(200, {
+                    "ok": True,
+                    "consensus": res,
+                    "autoDecision": auto_decision,
+                    "conflict": conflict_card,
+                    "statechartMermaid": render_statechart_mermaid(res["stage"]),
+                })
                 return
 
             if self.path == "/api/conflicts/open":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    card = open_conflict(
-                        root,
-                        topic_slug=slug,
-                        title=str(payload.get("title") or ""),
-                        conflict_kind=str(payload.get("conflictKind") or "design"),
-                        positions=payload.get("positions") if isinstance(payload.get("positions"), list) else [],
-                    )
-                    self._send_json(200, {"ok": True, "conflict": card})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                card = open_conflict(
+                    root,
+                    topic_slug=slug,
+                    title=str(payload.get("title") or ""),
+                    conflict_kind=str(payload.get("conflictKind") or "design"),
+                    positions=payload.get("positions") if isinstance(payload.get("positions"), list) else [],
+                )
+                self._send_json(200, {"ok": True, "conflict": card})
                 return
 
             if self.path == "/api/conflicts/prototype":
-                try:
-                    score_val = _parse_finite_float(payload, "score", default=0.0)
-                    latency_val = _parse_finite_float(payload, "latencyMs", default=None)
-                    card = add_prototype_benchmark(
-                        root,
-                        str(payload.get("conflictId") or ""),
-                        proto_id=str(payload.get("protoId") or ""),
-                        label=str(payload.get("label") or ""),
-                        owner=str(payload.get("owner") or "unknown"),
-                        passed=bool(payload.get("passed")),
-                        score=float(score_val if score_val is not None else 0.0),
-                        latency_ms=latency_val,
-                        notes=str(payload.get("notes") or ""),
-                    )
-                    ranking = rank_prototype_benchmarks(card["prototypes"]) if card["prototypes"] else None
-                    self._send_json(200, {"ok": True, "conflict": card, "ranking": ranking})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                score_val = _parse_finite_float(payload, "score", default=0.0)
+                latency_val = _parse_finite_float(payload, "latencyMs", default=None)
+                card = add_prototype_benchmark(
+                    root,
+                    str(payload.get("conflictId") or ""),
+                    proto_id=str(payload.get("protoId") or ""),
+                    label=str(payload.get("label") or ""),
+                    owner=str(payload.get("owner") or "unknown"),
+                    passed=bool(payload.get("passed")),
+                    score=float(score_val if score_val is not None else 0.0),
+                    latency_ms=latency_val,
+                    notes=str(payload.get("notes") or ""),
+                )
+                ranking = rank_prototype_benchmarks(card["prototypes"]) if card["prototypes"] else None
+                self._send_json(200, {"ok": True, "conflict": card, "ranking": ranking})
                 return
 
             if self.path == "/api/conflicts/resolve":
-                try:
-                    res = resolve_conflict(
-                        root,
-                        str(payload.get("conflictId") or ""),
-                        strategy=str(payload.get("strategy") or "weighted_chair"),
-                        winner_id=str(payload.get("winnerId") or ""),
-                        rationale=str(payload.get("rationale") or ""),
-                        decided_by_type=str(payload.get("decidedByType") or "human"),
-                        decided_by_id=str(payload.get("decidedById") or "chair"),
-                        evidence_uris=(payload.get("evidenceUris") if isinstance(payload.get("evidenceUris"), list) else None),
-                        adopted_from_actors=(payload.get("adoptedFromActors") if isinstance(payload.get("adoptedFromActors"), list) else None),
-                    )
-                    self._send_json(200, {"ok": True, **res})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                res = resolve_conflict(
+                    root,
+                    str(payload.get("conflictId") or ""),
+                    strategy=str(payload.get("strategy") or "weighted_chair"),
+                    winner_id=str(payload.get("winnerId") or ""),
+                    rationale=str(payload.get("rationale") or ""),
+                    decided_by_type=str(payload.get("decidedByType") or "human"),
+                    decided_by_id=str(payload.get("decidedById") or "chair"),
+                    evidence_uris=(payload.get("evidenceUris") if isinstance(payload.get("evidenceUris"), list) else None),
+                    adopted_from_actors=(payload.get("adoptedFromActors") if isinstance(payload.get("adoptedFromActors"), list) else None),
+                )
+                self._send_json(200, {"ok": True, **res})
                 return
 
             if self.path == "/api/questions/ask":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    q = ask_targeted_question(
-                        root,
-                        topic_slug=slug,
-                        from_actor_type=str(payload.get("fromActorType") or "human"),
-                        from_actor_id=str(payload.get("fromActorId") or "chair"),
-                        to_actor_id=str(payload.get("toActorId") or ""),
-                        question_text=str(payload.get("questionText") or ""),
-                        blocking=bool(payload.get("blocking")),
-                    )
-                    self._send_json(200, {"ok": True, "question": q})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                q = ask_targeted_question(
+                    root,
+                    topic_slug=slug,
+                    from_actor_type=str(payload.get("fromActorType") or "human"),
+                    from_actor_id=str(payload.get("fromActorId") or "chair"),
+                    to_actor_id=str(payload.get("toActorId") or ""),
+                    question_text=str(payload.get("questionText") or ""),
+                    blocking=bool(payload.get("blocking")),
+                )
+                self._send_json(200, {"ok": True, "question": q})
                 return
 
             if self.path == "/api/questions/answer":
-                try:
-                    q = answer_targeted_question(
-                        root,
-                        str(payload.get("questionId") or ""),
-                        answer_text=str(payload.get("answerText") or ""),
-                        answered_by_type=str(payload.get("answeredByType") or "ai"),
-                        answered_by_id=str(payload.get("answeredById") or "unknown"),
-                        source_uri=(str(payload.get("sourceUri")) if payload.get("sourceUri") else None),
-                    )
-                    self._send_json(200, {"ok": True, "question": q})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                q = answer_targeted_question(
+                    root,
+                    str(payload.get("questionId") or ""),
+                    answer_text=str(payload.get("answerText") or ""),
+                    answered_by_type=str(payload.get("answeredByType") or "ai"),
+                    answered_by_id=str(payload.get("answeredById") or "unknown"),
+                    source_uri=(str(payload.get("sourceUri")) if payload.get("sourceUri") else None),
+                )
+                self._send_json(200, {"ok": True, "question": q})
                 return
 
             if self.path == "/api/ideas/record":
-                try:
-                    slug = str(payload.get("topicSlug") or "").strip()
-                    impact = _parse_strict_int(payload, "impactScore", default=3)
-                    idea = record_improvement_idea(
-                        root,
-                        source_topic_slug=slug,
-                        actor_type=str(payload.get("actorType") or "ai"),
-                        actor_id=str(payload.get("actorId") or "unknown"),
-                        provider=str(payload.get("provider") or ""),
-                        title=str(payload.get("title") or ""),
-                        detail=str(payload.get("detail") or ""),
-                        impact_score=int(impact if impact is not None else 3),
-                    )
-                    self._send_json(200, {"ok": True, "idea": idea})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                slug = str(payload.get("topicSlug") or "").strip()
+                impact = _parse_strict_int(payload, "impactScore", default=3)
+                idea = record_improvement_idea(
+                    root,
+                    source_topic_slug=slug,
+                    actor_type=str(payload.get("actorType") or "ai"),
+                    actor_id=str(payload.get("actorId") or "unknown"),
+                    provider=str(payload.get("provider") or ""),
+                    title=str(payload.get("title") or ""),
+                    detail=str(payload.get("detail") or ""),
+                    impact_score=int(impact if impact is not None else 3),
+                )
+                self._send_json(200, {"ok": True, "idea": idea})
                 return
 
             if self.path == "/api/ideas/promote":
-                try:
-                    idea_id = str(payload.get("ideaId") or "").strip()
-                    new_slug = validate_slug(str(payload.get("newTopicSlug") or ""))
-                    new_title = str(payload.get("newTopicTitle") or new_slug).strip()
-                    raw_repos = payload.get("repos")
-                    raw_providers = payload.get("providers")
-                    if raw_repos is not None and not isinstance(raw_repos, list):
-                        raise ValueError("repos must be a list")
-                    if raw_providers is not None and not isinstance(raw_providers, list):
-                        raise ValueError("providers must be a list")
-                    existing_idea = get_idea(root, idea_id)
-                    if existing_idea["status"] != "open":
-                        raise ValueError(f"idea is not open for promotion: {idea_id} (status={existing_idea['status']})")
-                    created = create_topic_workspace(
-                        root,
-                        slug=new_slug,
-                        title=new_title,
-                        repos=raw_repos if raw_repos is not None else [root.name],
-                        providers=[str(p) for p in raw_providers] if raw_providers is not None else ["antigravity", "claude", "codex", "grok"],
-                    )
-                    promoted = promote_idea(root, idea_id, new_slug)
-                    sync_topic_to_memory(root, new_slug)
-                    self._send_json(200, {"ok": True, "idea": promoted, "topic": created})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                idea_id = str(payload.get("ideaId") or "").strip()
+                new_slug = validate_slug(str(payload.get("newTopicSlug") or ""))
+                new_title = str(payload.get("newTopicTitle") or new_slug).strip()
+                repos, providers = _topic_members(payload, root.name)
+                existing_idea = get_idea(root, idea_id)
+                if existing_idea["status"] != "open":
+                    raise ValueError(f"idea is not open for promotion: {idea_id} (status={existing_idea['status']})")
+                created = create_topic_workspace(
+                    root,
+                    slug=new_slug,
+                    title=new_title,
+                    repos=repos,
+                    providers=providers,
+                )
+                promoted = promote_idea(root, idea_id, new_slug)
+                sync_topic_to_memory(root, new_slug)
+                self._send_json(200, {"ok": True, "idea": promoted, "topic": created})
                 return
 
             if self.path == "/api/memory/consolidate":
-                try:
-                    res = consolidate_memory(root)
-                    self._send_json(200, {"ok": True, **res})
-                except (LedgerError, LockTimeout) as exc:
-                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
-                except ValueError as exc:
-                    self._send_json(400, {"ok": False, "message": str(exc)})
+                res = consolidate_memory(root)
+                self._send_json(200, {"ok": True, **res})
                 return
 
             self._send_json(404, {"ok": False, "message": "not found"})
