@@ -11,3 +11,6 @@ minutes/*/last-result.json
 .tools/
 .worktrees/
 *.egg-info/
+desktop/RoundtableDeck/.build/
+dist/
+.venv/

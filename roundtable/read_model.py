@@ -80,7 +80,7 @@ def export_topic(root: Path, slug: str) -> dict:
                 "id": key, "participant": record.get("participant"),
                 "round": record.get("round"),
                 "state": ("delivery-unknown" if record["state"] == "prepared"
-                          and (record.get("codex_send_claim") or record.get("codex_queue_claim") or record.get("grok_send_claim") or record.get("antigravity_send_claim") or receipt.get("state") == "sending")
+                          and (record.get("codex_send_claim") or record.get("codex_queue_claim") or record.get("grok_send_claim") or record.get("claude_send_claim") or record.get("antigravity_send_claim") or receipt.get("state") == "sending")
                           else record["state"]),
                 "receipt": receipt,
                 "submission_receipt": {
