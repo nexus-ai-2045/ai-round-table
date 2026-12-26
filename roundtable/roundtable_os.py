@@ -114,7 +114,7 @@ def _update_journal(
     mutator,
     *,
     commit_message: str = "roundtable-os: update journal",
-) -> dict[str, Any]:
+) -> Any:
     clean = validate_slug(slug)
     tdir = topic_dir(root, clean)
     tdir.mkdir(parents=True, exist_ok=True)
@@ -525,8 +525,9 @@ def build_relay_packets(
     focus_prompt: str,
     target_providers: list[str],
     quoted_opinions: list[dict[str, str]] | None = None,
+    open_questions: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """前回回答の引用と論点フォーカスを束ねて次ラウンド（引用リレー）を記録・生成する。"""
+    """前回回答の引用と論点フォーカス・未回答名指し質問を束ねて次ラウンド（引用リレー）を記録・生成する。"""
     if not focus_prompt.strip():
         raise ValueError("focus_prompt is required")
     if not target_providers:
@@ -541,6 +542,7 @@ def build_relay_packets(
         for q in quotes
         if str(q.get("summary") or "").strip()
     )
+    pending_qs = [q for q in (open_questions or []) if isinstance(q, dict) and str(q.get("status") or "open") == "open"]
 
     def _mutate(tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
         next_round = int(journal.get("round") or 1) + 1
@@ -550,13 +552,28 @@ def build_relay_packets(
 
         packets = []
         for prov in target_providers:
+            prov_key = (prov or "").strip().lower()
+            seat_qs = [
+                q for q in pending_qs
+                if str(q.get("toActorId") or q.get("to_actor_id") or "").strip().lower() == prov_key
+            ]
+            qa_block = ""
+            if seat_qs:
+                lines = ["\n## 名指し質問（要回答）"]
+                for q in seat_qs:
+                    blk = "[BLOCKING] " if q.get("blocking") else ""
+                    from_id = str(q.get("fromActorId") or q.get("from_actor_id") or "other")
+                    qtxt = str(q.get("questionText") or q.get("question_text") or "").strip()
+                    lines.append(f"- {blk}({from_id} → @{prov_key}): {qtxt}")
+                qa_block = "\n".join(lines) + "\n"
             instruction = (
                 f"[Round {next_round} 引用リレー / {prov}]\n"
                 f"以下の他席の要点を踏まえ、相違点・リスク・改善案に絞って回答してください。\n"
                 + (f"\n{quote_block}\n" if quote_block else "")
+                + qa_block
                 + f"\n## 座長からの追加論点\n{focus_prompt.strip()}\n"
             )
-            packets.append({"provider": prov, "round": next_round, "instruction": instruction})
+            packets.append({"provider": prov, "round": next_round, "instruction": instruction, "questionCount": len(seat_qs)})
 
         record = {
             "id": action_id,
