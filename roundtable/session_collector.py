@@ -20,13 +20,70 @@ _UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 _MAX_SCAN_BYTES = 2 * 1024 * 1024
 
 
+def _strip_markdown_links(text: str) -> str:
+    return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
+
+
 def _clean_text(raw: str, max_len: int = 220) -> str:
     text = re.sub(r"```.*?```", " ", raw, flags=re.DOTALL)
-    text = re.sub(r"[#>*`]+", " ", text)
+    text = _strip_markdown_links(text)
+    text = re.sub(r"[#>*`_~]+", " ", text)
     text = re.sub(r"\s+", " ", text).strip()
     if len(text) > max_len:
         return text[: max_len - 1].rstrip() + "…"
     return text
+
+
+def make_tldr(raw: str, max_len: int = 72) -> str:
+    """回答本文から 1 行の超要約（一言で言うと）を抽出する。"""
+    no_code = re.sub(r"```.*?```", "\n", raw, flags=re.DOTALL)
+    candidate = ""
+    for line in no_code.splitlines():
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith("#") or stripped.startswith("---") or stripped.startswith("|"):
+            continue
+        stripped = re.sub(r"^([-*•]|\d+\.)\s+", "", stripped)
+        cleaned = _clean_text(stripped, max_len=max_len * 2)
+        if len(cleaned) >= 6:
+            candidate = cleaned
+            break
+    if not candidate:
+        candidate = _clean_text(no_code, max_len=max_len * 2)
+    if not candidate:
+        return ""
+    if len(candidate) > max_len:
+        cut = candidate.find("。")
+        if 8 <= cut < max_len:
+            return candidate[: cut + 1]
+        return candidate[: max_len - 1].rstrip() + "…"
+    return candidate
+
+
+def _is_codex_wrapper_text(text: str) -> bool:
+    stripped = text.strip()
+    if not stripped:
+        return True
+    prefixes = (
+        "<environment_context",
+        "<INSTRUCTIONS",
+        "<turn_aborted",
+        "<permissions",
+        "# AGENTS.md instructions",
+        "<user_instructions",
+    )
+    return stripped.startswith(prefixes)
+
+
+def _clean_antigravity_user_text(raw: str) -> str:
+    m = re.search(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", raw, flags=re.DOTALL)
+    if m:
+        return m.group(1).strip()
+    cleaned = re.sub(r"<ADDITIONAL_METADATA>.*?</ADDITIONAL_METADATA>", " ", raw, flags=re.DOTALL)
+    cleaned = re.sub(r"<CONTEXT_SUMMARY>.*?</CONTEXT_SUMMARY>", " ", cleaned, flags=re.DOTALL)
+    cleaned = re.sub(r"<USER_REQUEST>|</USER_REQUEST>", " ", cleaned)
+    return cleaned.strip()
 
 
 def _extract_key_points(raw: str, limit: int = 3) -> list[str]:
@@ -162,7 +219,7 @@ def _parse_codex_jsonl(path: Path) -> dict[str, Any] | None:
         elif ev_type == "response_item":
             role = payload.get("role")
             txt = _extract_text_from_content(payload.get("content"))
-            if role == "user" and not first_user and txt.strip():
+            if role == "user" and not first_user and txt.strip() and not _is_codex_wrapper_text(txt):
                 first_user = txt
             elif role == "assistant" and txt.strip():
                 last_assistant = txt
@@ -207,17 +264,21 @@ def _parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
             continue
         if not isinstance(obj, dict):
             continue
-        ts = obj.get("timestamp") or obj.get("ts")
+        ts = obj.get("timestamp") or obj.get("ts") or obj.get("created_at")
         if isinstance(ts, str) and ts:
             last_ts = ts
-        role = str(obj.get("role") or obj.get("sender") or obj.get("type") or "").lower()
+        source = str(obj.get("source") or "").upper()
+        ev_type = str(obj.get("type") or "").upper()
+        role = str(obj.get("role") or obj.get("sender") or "").lower()
         raw_content = obj.get("content") if obj.get("content") is not None else obj.get("text")
         txt = _extract_text_from_content(raw_content)
         if not txt.strip():
             continue
-        if role in ("user", "human") and not first_user:
-            first_user = txt
-        elif role in ("assistant", "model", "ai", "response"):
+        if (source == "USER_EXPLICIT" or ev_type == "USER_INPUT" or role in ("user", "human")) and not first_user:
+            cleaned_user = _clean_antigravity_user_text(txt)
+            if cleaned_user:
+                first_user = cleaned_user
+        elif (source == "MODEL" and ev_type == "PLANNER_RESPONSE") or role in ("assistant", "model", "ai", "response"):
             last_assistant = txt
 
     return {
@@ -334,6 +395,7 @@ def extract_latest_assistant_response(
         "provider": prov,
         "threadRef": target_id,
         "title": parsed["title"],
+        "tldr": make_tldr(raw_text),
         "summary": _clean_text(raw_text, max_len=220),
         "rawExcerpt": raw_text[:4000],
         "keyPoints": _extract_key_points(raw_text, limit=3),

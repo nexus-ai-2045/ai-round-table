@@ -30,8 +30,16 @@ final class DeckViewModel: ObservableObject {
     @Published var showDetailDrawer: Bool = false
     @Published var detailTab: DetailTab = .spec
     @Published var topicDetail: TopicDetailResponse? = nil
+    @Published var handoffProvider: String = "codex"
     @Published var handoffBranch: String = ""
     @Published var handoffScope: String = "roundtable/**"
+    @Published var lastCopiedHandoffPrompt: String = ""
+    @Published var showImplReturnForm: Bool = false
+    @Published var implResultHandoffId: String = ""
+    @Published var implResultSummary: String = ""
+    @Published var implResultEvidence: String = ""
+    @Published var implResultCommit: String = ""
+    @Published var leftRailHidden: Bool = false
     @Published var learningTitle: String = ""
     @Published var learningMemo: String = ""
     @Published var memoryQuery: String = ""
@@ -69,6 +77,7 @@ struct DeckRootView: View {
     var onSnapThread: ((SeatThread) -> Void)?
     var onSnapChromeProfile: ((String) -> Void)?
     var onToggleWidthMode: ((PanelWidthMode) -> Void)?
+    var onToggleRightSidebar: (() -> Void)?
     var onDispatchPrompt: ((String, PStackMode, [String], Bool, @escaping @MainActor (Bool) -> Void) -> Void)?
     var onCreateTopic: ((String, [RepoSpecItem]) -> Void)?
     var onAdoptSpec: ((String, String) -> Void)?
@@ -77,7 +86,8 @@ struct DeckRootView: View {
     var onDiscoverSessions: (() -> Void)?
     var onBindSession: ((SeatThread, DiscoveredSession) -> Void)?
     var onLoadTopicDetail: ((String) -> Void)?
-    var onHandoffImpl: ((String, String) -> Void)?
+    var onHandoffImpl: ((String, String, String) -> Void)?
+    var onRecordImplResult: ((String, String, String, String) -> Void)?
     var onRecordLearning: ((String, String, String) -> Void)?
     var onCopyPrompt: ((String) -> Void)?
     var onPickRepoFolder: (() -> RepoSpecItem?)?
@@ -126,7 +136,7 @@ struct DeckRootView: View {
             topHeaderBar
             Divider().background(borderSubtle)
 
-            if state.widthMode == .wide {
+            if state.widthMode == .wide && !viewModel.leftRailHidden {
                 HStack(spacing: 0) {
                     topicsSidebarRail
                         .frame(width: 205)
@@ -219,6 +229,36 @@ struct DeckRootView: View {
             .background(Color.white.opacity(0.06))
             .clipShape(Capsule())
             .fixedSize(horizontal: true, vertical: false)
+
+            if isWide {
+                Button {
+                    viewModel.leftRailHidden.toggle()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 10.5))
+                        .foregroundColor(viewModel.leftRailHidden ? .white.opacity(0.55) : .cyan)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 3.5)
+                        .background(Color.white.opacity(0.06))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .help("左の話題レールを表示/非表示（本文領域を広げる）")
+            }
+
+            Button {
+                onToggleRightSidebar?()
+            } label: {
+                Image(systemName: "sidebar.right")
+                    .font(.system(size: 10.5))
+                    .foregroundColor(.white.opacity(0.75))
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 3.5)
+                    .background(Color.white.opacity(0.06))
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+            .buttonStyle(.plain)
+            .help("右アプリのサイドバー切替メニューを試行（非対応アプリは手動切替）")
 
             Button {
                 let next: PanelWidthMode = isWide ? .compact : .wide
@@ -379,9 +419,17 @@ struct DeckRootView: View {
                         .clipShape(RoundedRectangle(cornerRadius: 8))
                         .contentShape(Rectangle())
                         .onTapGesture {
-                            viewModel.state.activeSessionId = sess.id
-                            viewModel.topicDetail = nil
-                            viewModel.memorySearchResults = nil
+                            if viewModel.state.activeSessionId != sess.id {
+                                viewModel.state.activeSessionId = sess.id
+                                viewModel.topicDetail = nil
+                                viewModel.memorySearchResults = nil
+                                viewModel.implResultHandoffId = ""
+                                viewModel.lastCopiedHandoffPrompt = ""
+                                viewModel.showImplReturnForm = false
+                                viewModel.showAdoptForm = false
+                                viewModel.adoptSpecText = ""
+                                viewModel.adoptReasonText = ""
+                            }
                             if let firstThread = sess.threads.first {
                                 viewModel.state.activeRightProvider = firstThread.provider
                             }
@@ -414,6 +462,9 @@ struct DeckRootView: View {
                         }
                         if session.adoptGateReady {
                             adoptionGateCard(session)
+                        }
+                        if session.latestSpecVersion != nil {
+                            implementationHandoffCard(session)
                         }
                     }
 
@@ -683,20 +734,45 @@ struct DeckRootView: View {
                                 .foregroundColor(.white.opacity(0.6))
                         }
                     }
-                    HStack(spacing: 6) {
+                    HStack(spacing: 5) {
+                        Picker("", selection: $viewModel.handoffProvider) {
+                            ForEach(["codex", "claude", "devin", "cursor", "antigravity", "muse", "hermes", "q", "grok"], id: \.self) { p in
+                                Text(AIProvider(rawValue: p)?.displayName ?? p).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 82)
+                        .controlSize(.mini)
                         TextField("ブランチ名 (例: feat/\(session.slug))", text: $viewModel.handoffBranch)
                             .textFieldStyle(.plain)
                             .font(.system(size: 10))
                             .padding(5)
                             .background(Color.black.opacity(0.25))
                             .clipShape(RoundedRectangle(cornerRadius: 5))
-                        Button("受渡記録") {
+                        Button("作成＆コピー") {
                             let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
-                            onHandoffImpl?(br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
                             viewModel.handoffBranch = ""
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
+                    }
+                    if let results = detail.implResults, !results.isEmpty {
+                        Divider().background(borderSubtle)
+                        ForEach(results.prefix(3)) { r in
+                            HStack(spacing: 5) {
+                                Image(systemName: r.stale ? "exclamationmark.triangle.fill" : "checkmark.seal.fill")
+                                    .font(.system(size: 9))
+                                    .foregroundColor(r.stale ? .orange : .green)
+                                Text(r.summary)
+                                    .font(.system(size: 9.5))
+                                    .lineLimit(1)
+                                Spacer()
+                                Text(r.commitSha.isEmpty ? r.implementedSpecVersion : String(r.commitSha.prefix(7)))
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                        }
                     }
                     Divider().background(borderSubtle)
                     ForEach(detail.learningCards.prefix(4)) { c in
@@ -929,12 +1005,12 @@ struct DeckRootView: View {
             }
             HStack(spacing: 4) {
                 Picker("", selection: $viewModel.newQuestionTarget) {
-                    ForEach(["antigravity", "claude", "codex", "gemini", "grok", "chatgpt", "cursor"], id: \.self) { p in
-                        Text("@\(p)").tag(p)
+                    ForEach(["antigravity", "claude", "codex", "gemini", "grok", "devin", "muse", "hermes", "q", "chatgpt", "cursor"], id: \.self) { p in
+                        Text("@\(AIProvider(rawValue: p)?.shortLabel ?? p)").tag(p)
                     }
                 }
                 .labelsHidden()
-                .frame(width: 72)
+                .frame(width: 84)
                 .controlSize(.mini)
                 TextField("名指し質問を追加...", text: $viewModel.newQuestionText)
                     .textFieldStyle(.plain)
@@ -1043,7 +1119,10 @@ struct DeckRootView: View {
     }
 
     private func adoptionGateCard(_ session: RoundtableSession) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
+        let targets = viewModel.selectedTargetProviders()
+        let targetLabels = targets.compactMap { AIProvider(rawValue: $0)?.displayName ?? $0 }.joined(separator: ", ")
+
+        return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
                 Image(systemName: "checkmark.seal.fill")
                     .font(.system(size: 11))
@@ -1051,6 +1130,12 @@ struct DeckRootView: View {
                 Text("採用判断ゲート")
                     .font(.system(size: 11, weight: .bold))
                     .foregroundColor(Color(red: 0.55, green: 0.92, blue: 0.68))
+                Spacer()
+                if let ver = session.latestSpecVersion {
+                    Text("現行: \(ver)")
+                        .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.65))
+                }
             }
             if let summary = session.adoptGateSummary {
                 Text(summary)
@@ -1075,37 +1160,58 @@ struct DeckRootView: View {
             }
 
             HStack(spacing: 8) {
-                Button("採用して Spec 確定") {
-                    viewModel.showAdoptForm.toggle()
+                Button("全席の回答を統合して採用案を作成") {
+                    if viewModel.adoptSpecText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        viewModel.adoptSpecText = session.suggestedSpecDraft.isEmpty
+                            ? session.comparisonNotes.map { "- \($0)" }.joined(separator: "\n")
+                            : session.suggestedSpecDraft
+                    }
+                    if viewModel.adoptReasonText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        viewModel.adoptReasonText = session.suggestedReasonDraft.isEmpty
+                            ? "各席の提案要点を統合採用"
+                            : session.suggestedReasonDraft
+                    }
+                    viewModel.showAdoptForm = true
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(Color(red: 0.20, green: 0.66, blue: 0.44))
                 .controlSize(.small)
 
-                Button("追加で詰める（引用リレー）") {
-                    let targets = viewModel.selectedTargetProviders()
+                Button("引用リレー作成＆コピー") {
                     onRelayRound?(session.adoptGateSummary ?? "差分を1案に統合して", targets)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(targets.isEmpty)
             }
+
+            Text(targets.isEmpty ? "引用リレー送信先: 席のチェックを入れてください" : "引用リレー対象: \(targetLabels)（クリップボードにコピーされます）")
+                .font(.system(size: 9))
+                .foregroundColor(.white.opacity(0.58))
 
             if viewModel.showAdoptForm {
                 VStack(alignment: .leading, spacing: 6) {
-                    TextField("採用する設計仕様（Spec）の要点...", text: $viewModel.adoptSpecText)
-                        .textFieldStyle(.plain)
+                    Text("採用 Spec（編集可）")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                    TextEditor(text: $viewModel.adoptSpecText)
                         .font(.system(size: 10.5))
-                        .padding(6)
+                        .frame(minHeight: 62, maxHeight: 110)
+                        .scrollContentBackground(.hidden)
+                        .padding(5)
                         .background(Color.black.opacity(0.28))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
-                    TextField("人間が採用する理由（ADR記録用）...", text: $viewModel.adoptReasonText)
+                    Text("採用理由（ADR記録用）")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(.white.opacity(0.75))
+                    TextField("人間が採用する理由...", text: $viewModel.adoptReasonText)
                         .textFieldStyle(.plain)
                         .font(.system(size: 10.5))
                         .padding(6)
                         .background(Color.black.opacity(0.28))
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                     HStack {
-                        Button("裁定を確定して保存") {
+                        Button("この内容で Spec 確定・保存") {
                             let spec = viewModel.adoptSpecText.trimmingCharacters(in: .whitespacesAndNewlines)
                             let why = viewModel.adoptReasonText.trimmingCharacters(in: .whitespacesAndNewlines)
                             guard !spec.isEmpty, !why.isEmpty else { return }
@@ -1130,6 +1236,159 @@ struct DeckRootView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 9)
                 .stroke(Color.green.opacity(0.38), lineWidth: 1)
+        )
+        .clipShape(RoundedRectangle(cornerRadius: 9))
+    }
+
+    private func implementationHandoffCard(_ session: RoundtableSession) -> some View {
+        let handoffs = viewModel.topicDetail?.handoffs ?? []
+        let activeHid = viewModel.implResultHandoffId.isEmpty ? (handoffs.first?.id ?? "") : viewModel.implResultHandoffId
+        return VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Image(systemName: "arrow.triangle.branch")
+                    .font(.system(size: 11))
+                    .foregroundColor(.cyan)
+                Text("実装への受渡・結果の返却 (\(session.latestSpecVersion ?? ""))")
+                    .font(.system(size: 11, weight: .bold))
+                    .foregroundColor(.cyan)
+                Spacer()
+                Button(viewModel.showImplReturnForm ? "返却フォームを閉じる" : "実装結果を戻す") {
+                    viewModel.showImplReturnForm.toggle()
+                    if viewModel.implResultHandoffId.isEmpty, let first = handoffs.first?.id {
+                        viewModel.implResultHandoffId = first
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            if state.widthMode == .wide {
+                HStack(spacing: 6) {
+                    Picker("", selection: $viewModel.handoffProvider) {
+                        ForEach(["codex", "claude", "devin", "cursor", "antigravity", "muse", "hermes", "q", "grok"], id: \.self) { p in
+                            Text(AIProvider(rawValue: p)?.displayName ?? p).tag(p)
+                        }
+                    }
+                    .labelsHidden()
+                    .frame(width: 92)
+                    .controlSize(.small)
+
+                    TextField("ブランチ (feat/\(session.slug))", text: $viewModel.handoffBranch)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10))
+                        .padding(5)
+                        .background(Color.black.opacity(0.25))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+
+                    Button("実装依頼を作成＆コピー") {
+                        let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+                        onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.cyan)
+                    .controlSize(.small)
+                    .fixedSize()
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    TextField("ブランチ (feat/\(session.slug))", text: $viewModel.handoffBranch)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10))
+                        .padding(5)
+                        .background(Color.black.opacity(0.25))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    HStack(spacing: 6) {
+                        Picker("", selection: $viewModel.handoffProvider) {
+                            ForEach(["codex", "claude", "devin", "cursor", "antigravity", "muse", "hermes", "q", "grok"], id: \.self) { p in
+                                Text(AIProvider(rawValue: p)?.displayName ?? p).tag(p)
+                            }
+                        }
+                        .labelsHidden()
+                        .frame(width: 92)
+                        .controlSize(.small)
+                        Spacer()
+                        Button("実装依頼を作成＆コピー") {
+                            let br = viewModel.handoffBranch.trimmingCharacters(in: .whitespacesAndNewlines)
+                            onHandoffImpl?(viewModel.handoffProvider, br.isEmpty ? "feat/\(session.slug)" : br, viewModel.handoffScope)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.cyan)
+                        .controlSize(.small)
+                        .fixedSize()
+                    }
+                }
+            }
+
+            if !viewModel.lastCopiedHandoffPrompt.isEmpty {
+                HStack(spacing: 5) {
+                    Image(systemName: "doc.on.clipboard.fill")
+                        .font(.system(size: 9))
+                        .foregroundColor(.green)
+                    Text("依頼文をコピー済み（担当 AI にそのまま貼付してください）")
+                        .font(.system(size: 9))
+                        .foregroundColor(.white.opacity(0.75))
+                    Spacer()
+                    Button("再コピー") {
+                        onCopyPrompt?(viewModel.lastCopiedHandoffPrompt)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+            }
+
+            if viewModel.showImplReturnForm {
+                VStack(alignment: .leading, spacing: 5) {
+                    if !handoffs.isEmpty {
+                        Picker("対象 Handoff", selection: $viewModel.implResultHandoffId) {
+                            ForEach(handoffs.prefix(5)) { h in
+                                Text("\(h.provider) / \(h.worktreeBranch) (\(h.specVersion))").tag(h.id)
+                            }
+                        }
+                        .controlSize(.mini)
+                    }
+                    TextField("実装結果の要約（必須）...", text: $viewModel.implResultSummary)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 10))
+                        .padding(5)
+                        .background(Color.black.opacity(0.25))
+                        .clipShape(RoundedRectangle(cornerRadius: 5))
+                    HStack(spacing: 5) {
+                        TextField("検証証拠（例: pytest 71 passed）", text: $viewModel.implResultEvidence)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 10))
+                            .padding(5)
+                            .background(Color.black.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                        TextField("commit/PR", text: $viewModel.implResultCommit)
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 10))
+                            .frame(width: 90)
+                            .padding(5)
+                            .background(Color.black.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 5))
+                    }
+                    Button("結果を円卓へ保存") {
+                        let sum = viewModel.implResultSummary.trimmingCharacters(in: .whitespacesAndNewlines)
+                        guard !activeHid.isEmpty, !sum.isEmpty else { return }
+                        onRecordImplResult?(activeHid, sum, viewModel.implResultEvidence, viewModel.implResultCommit)
+                        viewModel.implResultSummary = ""
+                        viewModel.implResultEvidence = ""
+                        viewModel.implResultCommit = ""
+                        viewModel.showImplReturnForm = false
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.mini)
+                    .disabled(activeHid.isEmpty || viewModel.implResultSummary.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .background(Color.cyan.opacity(0.08))
+        .overlay(
+            RoundedRectangle(cornerRadius: 9)
+                .stroke(Color.cyan.opacity(0.35), lineWidth: 1)
         )
         .clipShape(RoundedRectangle(cornerRadius: 9))
     }
@@ -1242,9 +1501,25 @@ struct DeckRootView: View {
                     }
                 }
 
+                if !thread.tldr.isEmpty {
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text("一言")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(thread.provider.accentColor.opacity(0.22))
+                            .foregroundColor(thread.provider.accentColor)
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                        Text(thread.tldr)
+                            .font(.system(size: 10.5, weight: .bold))
+                            .foregroundColor(.white)
+                            .lineLimit(1)
+                    }
+                }
+
                 Text(thread.summary)
-                    .font(.system(size: 10.5))
-                    .foregroundColor(thread.hasCollectedAnswer ? .white.opacity(0.9) : .white.opacity(0.58))
+                    .font(.system(size: 10))
+                    .foregroundColor(thread.hasCollectedAnswer ? .white.opacity(0.80) : .white.opacity(0.55))
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
 

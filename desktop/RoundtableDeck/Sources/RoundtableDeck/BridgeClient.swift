@@ -39,6 +39,35 @@ struct BridgeHandoffPayload: Codable, Sendable {
     let acceptanceCriteria: [String]
 }
 
+struct BridgeHandoffResponse: Codable, Sendable {
+    let ok: Bool
+    var handoffPrompt: String? = nil
+}
+
+struct BridgeImplResultPayload: Codable, Sendable {
+    let topicSlug: String
+    let handoffId: String
+    let summary: String
+    let evidence: String
+    let commitSha: String
+}
+
+struct BridgeRelayRoundResponse: Codable, Sendable {
+    let ok: Bool
+    var relay: RelayBody? = nil
+
+    struct RelayBody: Codable, Sendable {
+        let round: Int
+        let packets: [RelayPacket]
+    }
+
+    struct RelayPacket: Codable, Sendable {
+        let provider: String
+        let round: Int
+        let instruction: String
+    }
+}
+
 struct BridgeCreateTopicPayload: Codable, Sendable {
     let slug: String
     let title: String
@@ -320,6 +349,38 @@ final class BridgeClient: Sendable {
             let (data, resp) = try await URLSession.shared.data(for: req)
             guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
             return try JSONDecoder().decode(BridgeConsensusEvaluateResponse.self, from: data).consensus
+        } catch {
+            return nil
+        }
+    }
+
+    func postHandoffImpl(_ payload: BridgeHandoffPayload) async -> BridgeHandoffResponse? {
+        let url = baseURL.appendingPathComponent("api/handoff-impl")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
+        do {
+            req.httpBody = try JSONEncoder().encode(payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            return try JSONDecoder().decode(BridgeHandoffResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    func postRelayRound(_ payload: BridgeRelayRoundPayload) async -> BridgeRelayRoundResponse? {
+        let url = baseURL.appendingPathComponent("api/relay-round")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
+        do {
+            req.httpBody = try JSONEncoder().encode(payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            return try JSONDecoder().decode(BridgeRelayRoundResponse.self, from: data)
         } catch {
             return nil
         }

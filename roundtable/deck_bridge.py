@@ -59,20 +59,71 @@ from .roundtable_os import (
     build_relay_packets,
     create_topic_workspace,
     prepare_worktree_handoff,
+    record_impl_result,
     record_learning,
     summarize_topic_os_state,
 )
 from .seat_adapters import AdapterRegistry
-from .session_collector import collect_topic_responses, discover_local_sessions
+from .session_collector import collect_topic_responses, discover_local_sessions, make_tldr
 
 _PROVIDER_LABELS = {
     "antigravity": ("Antigravity", "司令塔・統合"),
     "claude": ("Claude", "構造設計"),
     "codex": ("Codex", "並列実装"),
     "cursor": ("Cursor", "UI・リファクタ"),
-    "grok": ("Grok", "逆張りレビュー"),
+    "grok": ("Grok Bot", "逆張りレビュー"),
     "chatgpt": ("ChatGPT", "UX・別案"),
+    "devin": ("Devin", "自律実装"),
+    "muse": ("Muse", "発想構成"),
+    "hermes": ("Hermes", "高速連携"),
+    "q": ("Q", "クラウドCLI"),
 }
+
+
+def _build_suggested_spec_draft(threads: list[dict[str, Any]], slug: str) -> tuple[str, str]:
+    collected = [t for t in threads if t.get("hasCollectedAnswer")]
+    if not collected:
+        return "", ""
+    lines: list[str] = []
+    actors: list[str] = []
+    for t in collected:
+        prov = str(t.get("provider") or "seat")
+        actors.append(prov)
+        head = str(t.get("tldr") or "").strip() or str(t.get("summary") or "").strip()
+        if head:
+            lines.append(f"- [{prov}] {head}")
+    if not lines:
+        return "", ""
+    draft = f"## 統合採用案 ({slug})\n" + "\n".join(lines)
+    reason = f"{', '.join(actors)} の回答要点を統合採用（座長確認のうえ調整可）"
+    return draft, reason
+
+
+def _build_handoff_prompt(slug: str, rec: dict[str, Any], spec_md: str) -> str:
+    provider = str(rec.get("provider") or "codex")
+    repo = str(rec.get("target_repo") or "")
+    branch = str(rec.get("worktree_branch") or f"feat/{slug}")
+    scope = str(rec.get("allowed_scope") or "**")
+    ver = str(rec.get("spec_version") or "v1")
+    hid = str(rec.get("id") or "")
+    criteria = [str(c) for c in (rec.get("acceptance_criteria") or []) if str(c).strip()]
+    crit_block = "\n".join(f"- {c}" for c in criteria) if criteria else "- pytest / 既存チェック通過"
+    spec_excerpt = spec_md.strip()[:2500] if spec_md.strip() else "（採用 Spec ファイルを参照）"
+    return (
+        f"# 実装依頼 ({slug} / Spec {ver})\n\n"
+        f"- 担当: `{provider}`\n"
+        f"- 対象リポ: `{repo}`\n"
+        f"- 隔離ブランチ: `{branch}`\n"
+        f"- 変更許可範囲: `{scope}`\n"
+        f"- Handoff ID: `{hid}`\n\n"
+        f"## 採用仕様（抜粋）\n{spec_excerpt}\n\n"
+        f"## 完了条件\n{crit_block}\n\n"
+        f"## 完了後の返却事項\n"
+        f"1. 変更要約（1〜3行）\n"
+        f"2. テスト/検証コマンドと結果\n"
+        f"3. commit SHA または PR URL\n"
+        f"→ Roundtable Deck「受渡・学習」タブの「実装結果を円卓へ戻す」へ貼付して記録してください。\n"
+    )
 
 
 _AEL_CACHE_LOCK = threading.Lock()
@@ -329,12 +380,16 @@ def build_deck_state(
                 _, default_role = _PROVIDER_LABELS[provider]
                 if collected_item:
                     display_summary = str(collected_item.get("summary") or "")
+                    display_tldr = str(collected_item.get("tldr") or "").strip() or make_tldr(
+                        str(collected_item.get("rawExcerpt") or display_summary)
+                    )
                     key_points = [str(kp) for kp in (collected_item.get("keyPoints") or [])[:3]]
                     answer_updated_at = collected_item.get("updatedAt")
                 else:
                     display_summary = (
                         f"状態: {latest_state}" if latest_state != "idle" else "未回収（セッション紐付け後に収集）"
                     )
+                    display_tldr = ""
                     key_points = []
                     answer_updated_at = None
                 threads.append({
@@ -346,6 +401,7 @@ def build_deck_state(
                     "status": mapped,
                     "updatedAgo": f"R{exported['topic'].get('round') or 1}",
                     "isSubthread": False,
+                    "tldr": display_tldr,
                     "summary": display_summary,
                     "keyPoints": key_points,
                     "hasCollectedAnswer": has_collected,
@@ -382,6 +438,7 @@ def build_deck_state(
                 else f"合議待機中{spec_tag}"
             )
 
+            suggested_spec, suggested_reason = _build_suggested_spec_draft(threads, slug)
             sessions.append({
                 "id": f"sess-{slug}",
                 "slug": slug,
@@ -394,6 +451,8 @@ def build_deck_state(
                 "deliveryGateReason": delivery_gate_reason,
                 "adoptGateReady": adopt_gate_ready,
                 "adoptGateSummary": adopt_gate_summary,
+                "suggestedSpecDraft": suggested_spec,
+                "suggestedReasonDraft": suggested_reason,
                 "comparisonNotes": comparison_notes,
                 "collectedCount": collected_count,
                 "latestSpecVersion": os_summary["latest_spec_version"],
@@ -449,11 +508,27 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
             "targetRepo": str(a.get("target_repo") or ""),
             "worktreeBranch": str(a.get("worktree_branch") or ""),
             "provider": str(a.get("provider") or ""),
+            "allowedScope": str(a.get("allowed_scope") or "**"),
             "stale": bool(latest_spec_ver and a.get("spec_version") != latest_spec_ver),
             "at": str(a.get("at") or ""),
         }
         for a in actions
         if a.get("action") == "workspace.handoff_impl"
+    ]
+    impl_results = [
+        {
+            "id": str(a.get("id") or ""),
+            "handoffId": str(a.get("handoff_id") or ""),
+            "implementedSpecVersion": str(a.get("implemented_spec_version") or ""),
+            "latestSpecVersion": str(a.get("latest_spec_version") or ""),
+            "stale": bool(latest_spec_ver and a.get("implemented_spec_version") != latest_spec_ver),
+            "summary": str(a.get("summary") or ""),
+            "evidence": str(a.get("evidence") or ""),
+            "commitSha": str(a.get("commit_sha") or ""),
+            "at": str(a.get("at") or ""),
+        }
+        for a in actions
+        if a.get("action") == "workspace.result"
     ]
     learn_by_card: dict[str, dict[str, Any]] = {}
     for a in actions:
@@ -487,6 +562,7 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
         "latestSpecVersion": latest_spec_ver,
         "latestSpecMarkdown": latest_spec_md,
         "handoffs": list(reversed(handoffs)),
+        "implResults": list(reversed(impl_results)),
         "learningCards": list(learn_by_card.values()),
         "staleCount": summary["stale_results_count"],
         "memory": mem_bundle,
@@ -812,7 +888,10 @@ def make_handler(
             if parsed.path == "/api/state":
                 qs = parse_qs(parsed.query)
                 active_slug = (qs.get("active_slug") or [None])[0]
-                self._send_json(200, build_deck_state(root, active_slug=active_slug, registry=reg))
+                try:
+                    self._send_json(200, build_deck_state(root, active_slug=active_slug, registry=reg))
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 return
             if parsed.path == "/api/adapters":
                 self._send_json(200, {"ok": True, "adapters": reg.list_health()})
@@ -1065,17 +1144,48 @@ def make_handler(
             if self.path == "/api/handoff-impl":
                 try:
                     slug = str(payload.get("topicSlug") or "").strip()
+                    clean_slug = validate_slug(slug)
                     rec = prepare_worktree_handoff(
                         root,
-                        slug,
+                        clean_slug,
                         target_repo=str(payload.get("targetRepo") or root.name),
-                        worktree_branch=str(payload.get("worktreeBranch") or f"feat/{slug}"),
+                        worktree_branch=str(payload.get("worktreeBranch") or f"feat/{clean_slug}"),
                         provider=str(payload.get("provider") or "codex"),
                         allowed_scope=str(payload.get("allowedScope") or "**"),
                         acceptance_criteria=payload.get("acceptanceCriteria") or [],
                     )
-                    sync_topic_to_memory(root, slug)
-                    self._send_json(200, {"ok": True, "handoff": rec})
+                    spec_ver = str(rec.get("spec_version") or "")
+                    spec_md = ""
+                    if spec_ver:
+                        sp = topic_dir(root, clean_slug) / "specs" / f"spec_{spec_ver}.md"
+                        if sp.is_file():
+                            spec_md = sp.read_text(encoding="utf-8")
+                    handoff_prompt = _build_handoff_prompt(clean_slug, rec, spec_md)
+                    sync_topic_to_memory(root, clean_slug)
+                    self._send_json(200, {"ok": True, "handoff": rec, "handoffPrompt": handoff_prompt})
+                except (LedgerError, LockTimeout) as exc:
+                    self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
+                except ValueError as exc:
+                    self._send_json(400, {"ok": False, "message": str(exc)})
+                return
+
+            if self.path == "/api/impl-result":
+                try:
+                    slug = str(payload.get("topicSlug") or "").strip()
+                    clean_slug = validate_slug(slug)
+                    summary_txt = str(payload.get("summary") or "").strip()
+                    if not summary_txt:
+                        raise ValueError("summary is required")
+                    rec = record_impl_result(
+                        root,
+                        clean_slug,
+                        handoff_id=str(payload.get("handoffId") or "").strip(),
+                        summary=summary_txt,
+                        evidence=str(payload.get("evidence") or "").strip(),
+                        commit_sha=str(payload.get("commitSha") or "").strip(),
+                    )
+                    sync_topic_to_memory(root, clean_slug)
+                    self._send_json(200, {"ok": True, "result": rec})
                 except (LedgerError, LockTimeout) as exc:
                     self._send_json(409, {"ok": False, "message": f"台帳またはロック競合で安全停止しました: {exc}"})
                 except ValueError as exc:

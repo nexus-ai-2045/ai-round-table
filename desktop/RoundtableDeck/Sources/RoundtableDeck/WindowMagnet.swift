@@ -73,9 +73,11 @@ struct WindowMagnetLayout {
         screenFrame: CGRect,
         visibleFrame: CGRect,
         panelWidth: CGFloat,
+        panelOriginX: CGFloat? = nil,
         gap: CGFloat = 6
     ) -> CGRect {
-        let targetX = visibleFrame.minX + panelWidth + gap
+        let baseLeft = panelOriginX ?? visibleFrame.minX
+        let targetX = max(visibleFrame.minX, baseLeft + panelWidth + gap)
         let targetWidth = max(400, visibleFrame.maxX - targetX)
         let axTopY = screenFrame.maxY - visibleFrame.maxY
         return CGRect(x: targetX, y: axTopY, width: targetWidth, height: visibleFrame.height)
@@ -113,14 +115,24 @@ final class WindowMagnetController {
         guard validProfile else {
             return .manualGuideRequired(appName: "Google Chrome", reason: "不正なプロファイル名")
         }
-        let chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-        if FileManager.default.isExecutableFile(atPath: chromePath) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: chromePath)
-            proc.arguments = ["--profile-directory=\(profileDirectory)"]
-            try? proc.run()
+        let isRunning = findRunningApp(named: "Google Chrome") != nil
+        if !isRunning {
+            let chromePath = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+            if FileManager.default.isExecutableFile(atPath: chromePath) {
+                let proc = Process()
+                proc.executableURL = URL(fileURLWithPath: chromePath)
+                proc.arguments = ["--profile-directory=\(profileDirectory)"]
+                try? proc.run()
+            }
+            return .chatOpenRequested(appName: "Google Chrome", target: profileDirectory)
         }
-        return snapToRight(appName: "Google Chrome", panelWindow: panelWindow)
+        // 既存起動中に CLI 再実行すると空白ウィンドウが増殖するため既存窓のみ右スナップする
+        return snapToRight(
+            appName: "Google Chrome",
+            panelWindow: panelWindow,
+            preferredTitleHints: [],
+            activateTarget: true
+        )
     }
 
     func openAndSnapSeat(
@@ -132,14 +144,14 @@ final class WindowMagnetController {
         if let uuid = ThreadRefValidator.canonicalUUID(thread.threadRef) {
             if thread.provider == .codex, let url = URL(string: "codex://threads/\(uuid)") {
                 NSWorkspace.shared.open(url)
-                let snap = snapToRight(
-                    appName: thread.provider.macAppName,
-                    panelWindow: panelWindow,
-                    preferredTitleHints: [],
-                    activateTarget: false
-                )
-                if case .snapped = snap {
-                    return .chatOpenRequested(appName: "Codex", target: uuid)
+                let appName = findRunningApp(named: "ChatGPT") != nil ? "ChatGPT" : "Codex"
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self, weak panelWindow] in
+                    _ = self?.snapToRight(
+                        appName: appName,
+                        panelWindow: panelWindow,
+                        preferredTitleHints: [],
+                        activateTarget: true
+                    )
                 }
                 return .chatOpenRequested(appName: "Codex", target: uuid)
             }
@@ -148,6 +160,14 @@ final class WindowMagnetController {
                 proc.executableURL = URL(fileURLWithPath: claudeBin)
                 proc.arguments = ["--desktop", "--resume", uuid]
                 try? proc.run()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.45) { [weak self, weak panelWindow] in
+                    _ = self?.snapToRight(
+                        appName: "Claude",
+                        panelWindow: panelWindow,
+                        preferredTitleHints: [],
+                        activateTarget: true
+                    )
+                }
                 return .chatOpenRequested(appName: "Claude", target: uuid)
             }
         }
@@ -164,8 +184,80 @@ final class WindowMagnetController {
             appName: thread.provider.macAppName,
             panelWindow: panelWindow,
             preferredTitleHints: hints,
-            activateTarget: true
+            activateTarget: true,
+            allowSingleWindowFallback: true
         )
+    }
+
+    func toggleRightAppSidebar(appName: String) -> MagnetOutcome {
+        guard let targetApp = findRunningApp(named: appName) else {
+            return .appNotRunning(appName: appName)
+        }
+        guard AXIsProcessTrusted() else {
+            return .manualGuideRequired(appName: appName, reason: "アクセシビリティ権限未許可")
+        }
+        let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
+        var menuBarRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(appElement, kAXMenuBarAttribute as CFString, &menuBarRef) == .success,
+              let menuBar = menuBarRef,
+              CFGetTypeID(menuBar) == AXUIElementGetTypeID() else {
+            return .manualGuideRequired(appName: appName, reason: "サイドバー切替メニュー未公開（アプリ内で手動切替）")
+        }
+        if let item = findSidebarToggleMenuItem(in: menuBar as! AXUIElement, depth: 0) {
+            targetApp.activate(options: [.activateAllWindows])
+            let pressed = AXUIElementPerformAction(item, kAXPressAction as CFString)
+            if pressed == .success {
+                return .chatOpenRequested(appName: appName, target: "sidebar-toggle")
+            }
+        }
+        return .manualGuideRequired(appName: appName, reason: "サイドバー切替メニュー未検出（非対応アプリ）")
+    }
+
+    private func findSidebarToggleMenuItem(in element: AXUIElement, depth: Int) -> AXUIElement? {
+        guard depth <= 4 else { return nil }
+        var childrenRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(element, kAXChildrenAttribute as CFString, &childrenRef) == .success,
+              let children = childrenRef as? [AXUIElement] else {
+            return nil
+        }
+        let keywords = ["toggle sidebar", "hide sidebar", "show sidebar", "サイドバーを非表示", "サイドバーを表示", "サイドバーを切替"]
+        for child in children {
+            var roleRef: CFTypeRef?
+            let role = (AXUIElementCopyAttributeValue(child, kAXRoleAttribute as CFString, &roleRef) == .success)
+                ? (roleRef as? String ?? "") : ""
+            if role == (kAXMenuItemRole as String) {
+                var titleRef: CFTypeRef?
+                if AXUIElementCopyAttributeValue(child, kAXTitleAttribute as CFString, &titleRef) == .success,
+                   let title = (titleRef as? String)?.lowercased(),
+                   keywords.contains(where: { title.contains($0) }) {
+                    return child
+                }
+            }
+            if let hit = findSidebarToggleMenuItem(in: child, depth: depth + 1) {
+                return hit
+            }
+        }
+        return nil
+    }
+
+    private func findRunningApp(named appName: String) -> NSRunningApplication? {
+        NSWorkspace.shared.runningApplications.first { app in
+            (app.localizedName?.caseInsensitiveCompare(appName) == .orderedSame) ||
+            (app.bundleURL?.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(appName) == .orderedSame)
+        }
+    }
+
+    private func setWindowFrameStabilized(_ window: AXUIElement, axRect: CGRect) {
+        var origin = axRect.origin
+        var size = axRect.size
+        guard let posValue = AXValueCreate(.cgPoint, &origin),
+              let sizeValue = AXValueCreate(.cgSize, &size) else {
+            return
+        }
+        // size -> position -> size で最大化解除後や別スペース移動時の座標ズレを抑える
+        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
+        AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, posValue)
+        AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, sizeValue)
     }
 
     private func resolveClaudeCLI() -> String? {
@@ -182,14 +274,10 @@ final class WindowMagnetController {
         appName: String,
         panelWindow: NSWindow?,
         preferredTitleHints: [String] = [],
-        activateTarget: Bool = true
+        activateTarget: Bool = true,
+        allowSingleWindowFallback: Bool = false
     ) -> MagnetOutcome {
-        let running = NSWorkspace.shared.runningApplications.first { app in
-            (app.localizedName?.caseInsensitiveCompare(appName) == .orderedSame) ||
-            (app.bundleURL?.deletingPathExtension().lastPathComponent.caseInsensitiveCompare(appName) == .orderedSame)
-        }
-
-        guard let targetApp = running else {
+        guard let targetApp = findRunningApp(named: appName) else {
             return .appNotRunning(appName: appName)
         }
 
@@ -206,19 +294,28 @@ final class WindowMagnetController {
         }
 
         let panelWidth = panelWindow?.frame.width ?? 680
+        let panelOriginX = panelWindow?.frame.origin.x
         let axRect = WindowMagnetLayout.computeRightWindowFrame(
             screenFrame: screen.frame,
             visibleFrame: screen.visibleFrame,
-            panelWidth: panelWidth
+            panelWidth: panelWidth,
+            panelOriginX: panelOriginX
         )
 
         let appElement = AXUIElementCreateApplication(targetApp.processIdentifier)
         var windowsRef: CFTypeRef?
-        let allWindows: [AXUIElement] = (
+        let rawWindows: [AXUIElement] = (
             AXUIElementCopyAttributeValue(appElement, kAXWindowsAttribute as CFString, &windowsRef) == .success
             ? (windowsRef as? [AXUIElement]) ?? []
             : []
         )
+        let standardWindows = rawWindows.filter { win in
+            var subroleRef: CFTypeRef?
+            guard AXUIElementCopyAttributeValue(win, kAXSubroleAttribute as CFString, &subroleRef) == .success,
+                  let subrole = subroleRef as? String else { return true }
+            return subrole == (kAXStandardWindowSubrole as String)
+        }
+        let allWindows = standardWindows.isEmpty ? rawWindows : standardWindows
 
         let hints = preferredTitleHints
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }
@@ -233,8 +330,12 @@ final class WindowMagnetController {
                 return hints.contains { title.contains($0) }
             }
             if windowElement == nil {
-                // 誤った別ウィンドウを勝手に移動して「スナップ成功」と誤報しない
-                return .manualGuideRequired(appName: appName, reason: "一致するウィンドウ未検出（手動で該当チャットを選択）")
+                if allowSingleWindowFallback && allWindows.count == 1 {
+                    windowElement = allWindows.first
+                } else {
+                    // 複数窓がある時は誤った別ウィンドウを勝手に移動して成功誤報しない
+                    return .manualGuideRequired(appName: appName, reason: "一致するウィンドウ未検出（該当チャットを選択）")
+                }
             }
         } else {
             var focusedWindowRef: CFTypeRef?
@@ -265,36 +366,22 @@ final class WindowMagnetController {
         if AXUIElementCopyAttributeValue(targetWindow, fullScreenAttr, &fsValue) == .success,
            let isFullScreen = fsValue as? Bool, isFullScreen {
             AXUIElementSetAttributeValue(targetWindow, fullScreenAttr, kCFBooleanFalse)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) {
-                var delayedOrigin = axRect.origin
-                var delayedSize = axRect.size
-                if let pVal = AXValueCreate(.cgPoint, &delayedOrigin),
-                   let sVal = AXValueCreate(.cgSize, &delayedSize) {
-                    AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, pVal)
-                    AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sVal)
-                }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.65) { [weak self] in
+                self?.setWindowFrameStabilized(targetWindow, axRect: axRect)
             }
             return .snapped(appName: "\(appName)（フルスクリーン解除）", frame: axRect)
         }
 
-        var origin = axRect.origin
-        var size = axRect.size
-        if let posValue = AXValueCreate(.cgPoint, &origin),
-           let sizeValue = AXValueCreate(.cgSize, &size) {
-            AXUIElementSetAttributeValue(targetWindow, kAXPositionAttribute as CFString, posValue)
-            AXUIElementSetAttributeValue(targetWindow, kAXSizeAttribute as CFString, sizeValue)
-            var actualRef: CFTypeRef?
-            var actualPos = CGPoint.zero
-            if AXUIElementCopyAttributeValue(targetWindow, kAXPositionAttribute as CFString, &actualRef) == .success,
-               let aRef = actualRef,
-               CFGetTypeID(aRef) == AXValueGetTypeID(),
-               AXValueGetValue(aRef as! AXValue, .cgPoint, &actualPos),
-               abs(actualPos.x - axRect.origin.x) > 80 {
-                return .manualGuideRequired(appName: appName, reason: "座標未反映(x=\(Int(actualPos.x)))")
-            }
-            return .snapped(appName: appName, frame: axRect)
+        setWindowFrameStabilized(targetWindow, axRect: axRect)
+        var actualRef: CFTypeRef?
+        var actualPos = CGPoint.zero
+        if AXUIElementCopyAttributeValue(targetWindow, kAXPositionAttribute as CFString, &actualRef) == .success,
+           let aRef = actualRef,
+           CFGetTypeID(aRef) == AXValueGetTypeID(),
+           AXValueGetValue(aRef as! AXValue, .cgPoint, &actualPos),
+           abs(actualPos.x - axRect.origin.x) > 80 {
+            return .manualGuideRequired(appName: appName, reason: "座標未反映(x=\(Int(actualPos.x)))")
         }
-
-        return .manualGuideRequired(appName: appName, reason: "座標設定失敗")
+        return .snapped(appName: appName, frame: axRect)
     }
 }
