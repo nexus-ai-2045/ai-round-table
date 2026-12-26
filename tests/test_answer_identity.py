@@ -1,0 +1,184 @@
+"""回答が今の依頼へのものか、送る宛先と本文が人の確認した物かを確かめる。"""
+import json
+import urllib.error
+import urllib.request
+import threading
+
+import pytest
+
+from roundtable import deck_bridge
+from roundtable.roundtable_os import bind_seat_session, create_topic_workspace
+from roundtable.seat_adapters import AdapterHealth, AdapterRegistry, DispatchReceipt, PreflightUnavailableError, UsageHint
+from roundtable.session_collector import collect_topic_responses
+
+SID = {"claude": "aaaaaaaa-1111-2222-3333-444444444444", "codex": "bbbbbbbb-1111-2222-3333-555555555555"}
+
+
+class _Adapter:
+    tier = 1
+    capabilities = frozenset({"send"})
+
+    def __init__(self, provider, reject=False):
+        self.provider, self.reject, self.sent = provider, reject, []
+
+    def health(self):
+        return AdapterHealth(self.provider, 1, True, "fake", "ok")
+
+    def usage_status(self):
+        return UsageHint(self.provider, None, "未取得", "--", "test")
+
+    def dispatch(self, *, invocation_id, topic_slug, instruction, dry_run=True, thread_ref=None):
+        if self.reject:
+            raise PreflightUnavailableError("未接続")
+        self.sent.append((thread_ref, instruction))
+        return DispatchReceipt(invocation_id=invocation_id, provider=self.provider, transport="fake",
+                               tier=1, status="delivered", detail="ok")
+
+
+class _Chat:
+    """各社の会話記録と同じ形の JSONL。"""
+
+    def __init__(self, base, provider):
+        self.provider = provider
+        self.path = (base / "claude" / "p" / f"{SID['claude']}.jsonl" if provider == "claude" else
+                     base / "codex" / "2026" / "12" / "27" / f"rollout-x-{SID['codex']}.jsonl")
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.path.touch()
+
+    def add(self, record):
+        with self.path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(record, ensure_ascii=False) + "\n")
+
+    def say(self, role, text):
+        if self.provider == "claude":
+            self.add({"type": role, "message": {"role": role, "content": text}})
+        else:
+            self.add({"type": "response_item", "payload": {"role": role, "content": [{"type": "input_text", "text": text}]}})
+
+
+def _topic(tmp_path, *providers):
+    root = tmp_path / "root"
+    create_topic_workspace(root, slug="t1", title="x", repos=["r"], providers=list(providers))
+    for p in providers:
+        bind_seat_session(root, "t1", provider=p, thread_ref=SID[p])
+    return root
+
+
+def _send(root, adapter, prompt="設計を見て", **extra):
+    payload = {"topicSlug": "t1", "prompt": prompt, "providers": [adapter.provider]}
+    shown = deck_bridge.preview_deck_dispatch(root, payload)
+    reg = AdapterRegistry(adapters={adapter.provider: adapter})
+    return deck_bridge.enqueue_deck_dispatch(
+        root, {**payload, "dryRun": False, "reviewedDigest": shown["reviewedDigest"], **extra}, registry=reg)
+
+
+def _collect(root, tmp_path):
+    return collect_topic_responses(root, "t1", claude_projects_dir=tmp_path / "claude",
+                                   codex_sessions_dir=tmp_path / "codex", antigravity_brain_dir=tmp_path / "none")
+
+
+def _session(root):
+    return deck_bridge.build_deck_state(root)["sessions"][0]
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_only_the_answer_after_the_request_counts(tmp_path, provider):
+    root, adapter, chat = _topic(tmp_path, provider), _Adapter(provider), _Chat(tmp_path, provider)
+    chat.say("user", "別件の質問")
+    chat.say("assistant", "別件への古い回答です")
+    assert _send(root, adapter)["ok"]
+
+    waiting = _collect(root, tmp_path)
+    assert waiting["collected"] == [] and [p["provider"] for p in waiting["pending"]] == [provider]
+    assert _session(root)["adoptGateReady"] is False
+
+    chat.say("user", adapter.sent[0][1])
+    chat.say("assistant", "依頼への回答です")
+    chat.say("user", "ところで別の話")
+    chat.say("assistant", "別の話への回答です")
+    got = _collect(root, tmp_path)["collected"]
+    assert [g["rawExcerpt"] for g in got] == ["依頼への回答です"]
+    assert got[0]["requestId"] in adapter.sent[0][1]
+    assert _session(root)["adoptGateReady"] is True
+
+
+def test_collected_answer_stops_counting_after_a_new_request(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.say("user", adapter.sent[0][1])
+    chat.say("assistant", "1回目の回答です")
+    _collect(root, tmp_path)
+    assert _session(root)["collectedCount"] == 1
+    _send(root, adapter, "2回目の依頼")
+    session = _session(root)
+    assert (session["collectedCount"], session["adoptGateReady"], session["comparisonNotes"]) == (0, False, [])
+
+
+def test_request_queued_while_claude_is_busy_is_found(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add({"type": "attachment", "attachment": {"type": "queued_command", "prompt": adapter.sent[0][1]}})
+    chat.add({"type": "user", "isMeta": True, "message": {"content": "Stop hook feedback:\n直して"}})
+    chat.add({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}})
+    chat.say("assistant", "依頼への回答です")
+    assert _collect(root, tmp_path)["collected"][0]["summary"] == "依頼への回答です"
+
+
+def test_answer_without_a_sent_request_is_kept_but_marked(tmp_path):
+    root, chat = _topic(tmp_path, "claude"), _Chat(tmp_path, "claude")
+    chat.say("assistant", "手で頼んだ回答です")
+    assert _collect(root, tmp_path)["collected"][0]["requestId"] is None
+    session = _session(root)
+    assert session["adoptGateReady"] is True and "依頼との対応は未確認" in session["adoptGateSummary"]
+    # 送れずに手貼りへ回った依頼も、貼る人が ID の行を省くことがあるので同じ扱いにする
+    _send(root, _Adapter("claude", reject=True))
+    assert _collect(root, tmp_path)["collected"][0]["requestId"] is None
+
+
+def test_live_send_needs_the_reviewed_recipient_and_text(tmp_path):
+    root, adapter = _topic(tmp_path, "claude"), _Adapter("claude")
+    payload = {"topicSlug": "t1", "prompt": "確認した本文", "providers": ["claude"]}
+    shown = deck_bridge.preview_deck_dispatch(root, payload)
+    assert shown["recipients"][0]["threadRef"] == SID["claude"]
+    assert "確認した本文" in shown["recipients"][0]["instruction"]
+    reg = AdapterRegistry(adapters={"claude": adapter})
+    live = lambda **kw: deck_bridge.enqueue_deck_dispatch(root, {**payload, "dryRun": False, **kw}, registry=reg)
+    digest = shown["reviewedDigest"]
+
+    assert live()["status_code"] == 409
+    assert live(reviewedDigest=digest, prompt="差し替えた本文")["status_code"] == 409
+    assert live(reviewedDigest=digest, mode="レビュー")["status_code"] == 409
+    assert live(reviewedDigest=digest, providers=["claude", "codex"])["status_code"] == 409
+    bind_seat_session(root, "t1", provider="claude", thread_ref=SID["codex"])
+    assert live(reviewedDigest=digest)["status_code"] == 409
+    assert adapter.sent == []
+    assert json.loads((root / "minutes/t1/journal.json").read_text())["invocations"] == {}
+
+    bind_seat_session(root, "t1", provider="claude", thread_ref=SID["claude"])
+    assert live(reviewedDigest=digest)["ok"] is True
+    ref, text = adapter.sent[0]
+    # 確認画面との違いは、送信時に決まる番号だけ
+    head, _, _ = shown["recipients"][0]["instruction"].rpartition("[依頼ID: ")
+    assert ref == SID["claude"] and text.startswith(head + "[依頼ID: deck-")
+
+
+def test_preview_over_http_writes_nothing(tmp_path):
+    root = _topic(tmp_path, "claude")
+    before = sorted(str(p) for p in (root / "minutes").rglob("*"))
+    server = deck_bridge.create_server(root, host="127.0.0.1", port=0, auth_token="tok")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    try:
+        def post(body, token="tok"):
+            return urllib.request.urlopen(urllib.request.Request(
+                f"http://127.0.0.1:{server.server_address[1]}/api/dispatch-preview", data=json.dumps(body).encode(),
+                headers={"Content-Type": "application/json", "X-Roundtable-Token": token}), timeout=30)
+        body = {"topicSlug": "t1", "prompt": "p", "providers": ["claude"]}
+        assert json.loads(post(body).read())["reviewedDigest"]
+        for bad, token, code in ((body, "no", 401), ({**body, "prompt": ""}, "tok", 400)):
+            with pytest.raises(urllib.error.HTTPError) as err:
+                post(bad, token)
+            assert err.value.code == code
+    finally:
+        server.shutdown()
+        server.server_close()
+    assert sorted(str(p) for p in (root / "minutes").rglob("*")) == before
