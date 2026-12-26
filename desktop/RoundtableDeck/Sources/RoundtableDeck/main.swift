@@ -189,12 +189,83 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             sem.signal()
             return
         }
+        // Wave 5/6 loop: blocking question -> consensus blocked -> answer -> auto-proceed -> conflict + prototypes -> idea promote
+        guard let qRes = await client.postJSON(path: "api/questions/ask", object: [
+            "topicSlug": slug, "fromActorType": "ai", "fromActorId": "claude",
+            "toActorId": "codex", "questionText": "E2E境界確認", "blocking": true
+        ]), let qObj = qRes["question"] as? [String: Any], let qId = qObj["questionId"] as? String else {
+            fputs("BRIDGE_E2E_FAIL: questions/ask failed\n", stderr)
+            sem.signal()
+            return
+        }
+        let cBlocked = await client.evaluateConsensus(BridgeConsensusEvaluatePayload(topicSlug: slug, allowAutoAdopt: false))
+        guard cBlocked?.stage == "awaiting_answers", cBlocked?.autoProceed == false else {
+            fputs("BRIDGE_E2E_FAIL: expected awaiting_answers, got \(String(describing: cBlocked?.stage))\n", stderr)
+            sem.signal()
+            return
+        }
+        let ansOK = await client.postSimple(
+            path: "api/questions/answer",
+            payload: BridgeAnswerQuestionPayload(questionId: qId, answerText: "確認済み", answeredByType: "ai", answeredById: "codex")
+        )
+        let memHit = await client.searchMemory(query: "E2E境界確認", topicSlug: slug)
+        guard ansOK, (memHit?.items.count ?? 0) >= 1 else {
+            fputs("BRIDGE_E2E_FAIL: answer=\(ansOK) memHits=\(memHit?.items.count ?? -1)\n", stderr)
+            sem.signal()
+            return
+        }
+        guard let cAutoRes = await client.postJSON(path: "api/consensus/evaluate", object: [
+            "topicSlug": slug,
+            "allowAutoAdopt": false,
+            "opinions": [
+                ["seatId": "s-claude", "provider": "claude", "summary": "同意します", "stance": "agree"],
+                ["seatId": "s-codex", "provider": "codex", "summary": "LGTM 承認", "stance": "agree"]
+            ]
+        ]), let cAuto = cAutoRes["consensus"] as? [String: Any], (cAuto["autoProceed"] as? Bool) == true else {
+            fputs("BRIDGE_E2E_FAIL: unanimous autoProceed check failed\n", stderr)
+            sem.signal()
+            return
+        }
+        guard let confRes = await client.postJSON(path: "api/conflicts/open", object: [
+            "topicSlug": slug, "title": "E2E検索方式", "conflictKind": "design", "positions": []
+        ]), let cObj = confRes["conflict"] as? [String: Any], let confId = cObj["conflictId"] as? String else {
+            fputs("BRIDGE_E2E_FAIL: conflicts/open failed\n", stderr)
+            sem.signal()
+            return
+        }
+        let p1 = await client.postSimple(path: "api/conflicts/prototype", payload: BridgeConflictPrototypePayload(conflictId: confId, protoId: "p1", label: "案A", owner: "claude", passed: true, score: 92, latencyMs: 10))
+        let resOK = await client.postSimple(path: "api/conflicts/resolve", payload: BridgeConflictResolvePayload(conflictId: confId, strategy: "prototype_win", winnerId: "p1", rationale: "E2E勝案", decidedByType: "system", decidedById: "consensus"))
+        guard p1 && resOK else {
+            fputs("BRIDGE_E2E_FAIL: proto=\(p1) resolve=\(resOK)\n", stderr)
+            sem.signal()
+            return
+        }
+        guard let ideaRes = await client.postJSON(path: "api/ideas/record", object: [
+            "topicSlug": slug, "actorType": "ai", "actorId": "grok", "provider": "grok",
+            "title": "E2E改善案", "detail": "テスト自動改善", "impactScore": 4
+        ]), let ideaObj = ideaRes["idea"] as? [String: Any], let ideaId = ideaObj["ideaId"] as? String else {
+            fputs("BRIDGE_E2E_FAIL: ideas/record failed\n", stderr)
+            sem.signal()
+            return
+        }
+        let promoOK = await client.postSimple(
+            path: "api/ideas/promote",
+            payload: BridgePromoteIdeaPayload(ideaId: ideaId, newTopicSlug: "e2e-promoted-idea", newTopicTitle: "E2E改善案")
+        )
+        guard promoOK else {
+            fputs("BRIDGE_E2E_FAIL: ideas/promote failed\n", stderr)
+            sem.signal()
+            return
+        }
         print("BRIDGE_E2E_PASSED: slug=\(slug) adapters=\(adapters.adapters.count) all_endpoints=ALL_OK")
         box.code = 0
         sem.signal()
     }
 
-    _ = sem.wait(timeout: .now() + 8.0)
+    if sem.wait(timeout: .now() + 30.0) == .timedOut {
+        fputs("BRIDGE_E2E_FAIL: timed out after 30s\n", stderr)
+        return 1
+    }
     return box.code
 }
 
@@ -221,12 +292,17 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         merged.activeRightProvider = current.activeRightProvider
         merged.selectedChromeProfile = current.selectedChromeProfile
         merged.selectedProviderFilter = current.selectedProviderFilter
-        let targetSlug = preferredSlug ?? current.activeSession?.slug
+        let oldSlug = current.activeSession?.slug
+        let targetSlug = preferredSlug ?? oldSlug
         if let slug = targetSlug, let matched = merged.sessions.first(where: { $0.slug == slug }) {
             merged.activeSessionId = matched.id
             if current.selectedRepoFilter == "すべてのリポジトリ" || matched.repos.contains(current.selectedRepoFilter) {
                 merged.selectedRepoFilter = current.selectedRepoFilter
             }
+        }
+        if merged.activeSession?.slug != oldSlug {
+            viewModel.topicDetail = nil
+            viewModel.memorySearchResults = nil
         }
         viewModel.state = merged
     }
@@ -304,6 +380,12 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                     if ok, let live = await self.bridge.fetchState(activeSlug: safeSlug), !live.sessions.isEmpty {
                         self.applyLiveState(live, to: viewModel, preferredSlug: safeSlug)
+                        if viewModel.showDetailDrawer {
+                            let fetched = await self.bridge.fetchTopicDetail(slug: safeSlug)
+                            if viewModel.state.activeSession?.slug == safeSlug {
+                                viewModel.topicDetail = fetched
+                            }
+                        }
                         viewModel.state.magnetStatusText = "新規話題を作成: \(title)"
                     } else {
                         viewModel.state.magnetStatusText = ok ? "新規話題を作成しました" : "ブリッジ未接続のためローカル待機"
@@ -394,7 +476,10 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
             onLoadTopicDetail: { [weak self] slug in
                 guard let self else { return }
                 Task { @MainActor in
-                    viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                    let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                    // 高速話題切替時の stale 上書きを防止
+                    guard viewModel.state.activeSession?.slug == slug else { return }
+                    viewModel.topicDetail = fetched
                 }
             },
             onHandoffImpl: { [weak self] branch, scope in
@@ -414,7 +499,10 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         )
                     )
                     if ok {
-                        viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
                         viewModel.state.magnetStatusText = "受渡しを記録: \(branch)"
                     } else {
                         viewModel.state.magnetStatusText = "受渡し記録に失敗（先に Spec を採用してください）"
@@ -431,7 +519,10 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                         payload: BridgeLearnPayload(topicSlug: slug, cardId: cid, title: title, status: status, memo: memo)
                     )
                     if ok {
-                        viewModel.topicDetail = await self.bridge.fetchTopicDetail(slug: slug)
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
                         viewModel.state.magnetStatusText = "学習カードを記録: \(title)"
                     } else {
                         viewModel.state.magnetStatusText = "学習カード記録に失敗"
@@ -454,6 +545,132 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return RepoSpecItem(name: url.lastPathComponent, path: url.path)
                 }
                 return nil
+            },
+            onEvaluateConsensus: { [weak self] allowAutoAdopt in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    if let res = await self.bridge.evaluateConsensus(BridgeConsensusEvaluatePayload(topicSlug: slug, allowAutoAdopt: allowAutoAdopt)) {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "合議判定: \(res.stageLabel)"
+                    } else {
+                        viewModel.state.magnetStatusText = "合議判定に失敗しました"
+                    }
+                }
+            },
+            onSearchMemory: { [weak self] query, actorFilter in
+                guard let self else { return }
+                Task { @MainActor in
+                    let res = await self.bridge.searchMemory(query: query, actorType: actorFilter)
+                    viewModel.memorySearchResults = res?.items
+                    viewModel.state.magnetStatusText = "記憶検索: \(res?.items.count ?? 0)件ヒット"
+                }
+            },
+            onConsolidateMemory: { [weak self] in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(path: "api/memory/consolidate", payload: BridgeEmptyPayload())
+                    if ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "Sleep統合を完了しました"
+                    } else {
+                        viewModel.state.magnetStatusText = "Sleep統合に失敗しました"
+                    }
+                }
+            },
+            onAskQuestion: { [weak self] toActor, text, blocking in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/questions/ask",
+                        payload: BridgeAskQuestionPayload(topicSlug: slug, fromActorType: "human", fromActorId: "chair", toActorId: toActor, questionText: text, blocking: blocking)
+                    )
+                    if ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "@\(toActor) へ質問を登録"
+                    } else {
+                        viewModel.state.magnetStatusText = "質問の登録に失敗しました"
+                    }
+                }
+            },
+            onAnswerQuestion: { [weak self] qid, answerText, _ in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/questions/answer",
+                        payload: BridgeAnswerQuestionPayload(questionId: qid, answerText: answerText, answeredByType: "human", answeredById: "chair")
+                    )
+                    if ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "質問への回答を記録しました"
+                    } else {
+                        viewModel.state.magnetStatusText = "回答の記録に失敗しました"
+                    }
+                }
+            },
+            onResolveConflict: { [weak self] conflictId, winnerId, rationale in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/conflicts/resolve",
+                        payload: BridgeConflictResolvePayload(conflictId: conflictId, strategy: "prototype_win", winnerId: winnerId, rationale: rationale, decidedByType: "system", decidedById: "consensus")
+                    )
+                    if ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                        viewModel.state.magnetStatusText = "対立を勝案 \(winnerId) で解決"
+                    } else {
+                        viewModel.state.magnetStatusText = "対立の解決記録に失敗しました"
+                    }
+                }
+            },
+            onPromoteIdea: { [weak self] idea in
+                guard let self else { return }
+                let slug = viewModel.state.activeSession?.slug ?? ""
+                let suffix = String(idea.ideaId.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.suffix(6))
+                let baseSlug = normalizeTopicSlug(idea.title)
+                let newSlug = suffix.isEmpty ? baseSlug : "\(baseSlug)-\(suffix)"
+                Task { @MainActor in
+                    let ok = await self.bridge.postSimple(
+                        path: "api/ideas/promote",
+                        payload: BridgePromoteIdeaPayload(ideaId: idea.ideaId, newTopicSlug: newSlug, newTopicTitle: idea.title)
+                    )
+                    if ok, let live = await self.bridge.fetchState(activeSlug: newSlug), !live.sessions.isEmpty {
+                        self.applyLiveState(live, to: viewModel, preferredSlug: newSlug)
+                        if viewModel.showDetailDrawer {
+                            let fetched = await self.bridge.fetchTopicDetail(slug: newSlug)
+                            if viewModel.state.activeSession?.slug == newSlug {
+                                viewModel.topicDetail = fetched
+                            }
+                        }
+                        viewModel.state.magnetStatusText = "アイデアを新規話題へ昇格: \(idea.title)"
+                    } else if ok {
+                        let fetched = await self.bridge.fetchTopicDetail(slug: slug)
+                        if viewModel.state.activeSession?.slug == slug {
+                            viewModel.topicDetail = fetched
+                        }
+                    } else {
+                        viewModel.state.magnetStatusText = "アイデア昇格に失敗（slug衝突またはブリッジを確認）"
+                    }
+                }
             }
         )
 
@@ -532,9 +749,15 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         let state = DeckState.fixture(fixture)
         let size = NSSize(width: state.widthMode.fallbackWidth, height: 780)
         let viewModel = DeckViewModel(state: state)
-        if fixture == "detail_drawer" {
+        if fixture == "detail_drawer" || fixture == "drawer_memory" || fixture == "drawer_conflicts" || fixture == "drawer_ideas" {
             viewModel.showDetailDrawer = true
             viewModel.topicDetail = DeckState.detailFixture()
+            switch fixture {
+            case "drawer_memory": viewModel.detailTab = .memory
+            case "drawer_conflicts": viewModel.detailTab = .conflicts
+            case "drawer_ideas": viewModel.detailTab = .ideas
+            default: viewModel.detailTab = .spec
+            }
         }
         let hostingView = NSHostingView(rootView: DeckRootView(viewModel: viewModel).frame(width: size.width, height: size.height))
         hostingView.frame = NSRect(origin: .zero, size: size)

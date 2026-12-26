@@ -133,6 +133,142 @@ struct LearningCardRecord: Identifiable, Codable, Sendable {
     var id: String { cardId }
 }
 
+struct AIProviderProfileItem: Identifiable, Codable, Sendable {
+    let provider: String
+    let displayName: String
+    let shortBadge: String
+    let strengths: [String]
+    let preferredRoles: [String]
+    let consensusWeight: Double
+    let notes: String
+    var id: String { provider }
+}
+
+struct MemoryEventItem: Identifiable, Codable, Sendable {
+    let eventId: String
+    let topicSlug: String
+    let roundNo: Int
+    let memoryTier: String
+    let actorType: String
+    let actorId: String
+    let provider: String
+    let eventKind: String
+    let title: String
+    let content: String
+    let sourceUri: String
+    let validFrom: String
+    let validTo: String?
+    let supersededBy: String?
+    let salience: Double
+    var id: String { eventId }
+}
+
+struct DecisionRecordItem: Identifiable, Codable, Sendable {
+    let decisionId: String
+    let topicSlug: String
+    let decisionKind: String
+    let decidedByType: String
+    let decidedById: String
+    let summary: String
+    let rationale: String
+    let adoptedFromActors: [String]
+    let evidenceUris: [String]
+    let reversible: Bool
+    let createdAt: String
+    var id: String { decisionId }
+}
+
+struct PrototypeBenchmarkItem: Identifiable, Codable, Sendable {
+    let id: String
+    let label: String
+    let owner: String
+    let passed: Bool
+    let score: Double
+    let latencyMs: Double?
+    let notes: String?
+}
+
+struct ConflictCardItem: Identifiable, Codable, Sendable {
+    let conflictId: String
+    let topicSlug: String
+    let title: String
+    let conflictKind: String
+    let status: String
+    let prototypes: [PrototypeBenchmarkItem]
+    let resolutionStrategy: String
+    let winnerId: String?
+    let resolutionRationale: String?
+    let createdAt: String
+    var id: String { conflictId }
+}
+
+struct TargetedQuestionItem: Identifiable, Codable, Sendable {
+    let questionId: String
+    let topicSlug: String
+    let fromActorType: String
+    let fromActorId: String
+    let toActorId: String
+    let questionText: String
+    let blocking: Bool
+    let status: String
+    let answerText: String?
+    let answeredById: String?
+    let createdAt: String
+    var id: String { questionId }
+}
+
+struct ImprovementIdeaItem: Identifiable, Codable, Sendable {
+    let ideaId: String
+    let sourceTopicSlug: String
+    let actorType: String
+    let actorId: String
+    let provider: String
+    let title: String
+    let detail: String
+    let impactScore: Int
+    let status: String
+    let promotedTopicSlug: String?
+    let createdAt: String
+    var id: String { ideaId }
+}
+
+struct ConsensusSummaryItem: Codable, Sendable {
+    let stage: String
+    let autoProceed: Bool
+    let unanimous: Bool
+    let agreeActors: [String]
+    let dissentActors: [String]
+    let recommendedAction: String
+    let rationale: String
+    let requiresChair: Bool
+
+    var stageLabel: String {
+        switch stage {
+        case "unanimous_auto_ready": return "自明合意→自動進行可"
+        case "awaiting_answers": return "blocking質問待ち"
+        case "empirical_tiebreak": return "実験証拠で決着"
+        case "prototype_arena": return "対立・3案比較"
+        case "chair_escalation": return "座長裁定待ち"
+        default: return "意見収集"
+        }
+    }
+}
+
+struct TopicMemoryBundle: Codable, Sendable {
+    let events: [MemoryEventItem]
+    let decisions: [DecisionRecordItem]
+    let conflicts: [ConflictCardItem]
+    let questions: [TargetedQuestionItem]
+    let ideas: [ImprovementIdeaItem]
+    let actorCounts: [String: Int]
+}
+
+struct MemorySearchResponse: Codable, Sendable {
+    let ok: Bool
+    let items: [MemoryEventItem]
+    let counts: [String: Int]
+}
+
 struct TopicDetailResponse: Codable, Sendable {
     let ok: Bool
     let slug: String
@@ -141,6 +277,10 @@ struct TopicDetailResponse: Codable, Sendable {
     let handoffs: [HandoffRecord]
     let learningCards: [LearningCardRecord]
     let staleCount: Int
+    var memory: TopicMemoryBundle? = nil
+    var consensus: ConsensusSummaryItem? = nil
+    var aiProfiles: [AIProviderProfileItem]? = nil
+    var statechartMermaid: String? = nil
 }
 
 struct DiscoveredSession: Identifiable, Codable, Sendable {
@@ -611,7 +751,155 @@ struct DeckState: Codable, Sendable {
                     at: "2026-12-26T07:10:00Z"
                 )
             ],
-            staleCount: 1
+            staleCount: 1,
+            memory: TopicMemoryBundle(
+                events: [
+                    MemoryEventItem(
+                        eventId: "evt-h1",
+                        topicSlug: "roundtable-deck-v3",
+                        roundNo: 2,
+                        memoryTier: "episodic",
+                        actorType: "human",
+                        actorId: "chair",
+                        provider: "",
+                        eventKind: "prompt",
+                        title: "記憶DBと合議ルールの統合方針",
+                        content: "SQLite単一ファイル＋Bi-temporalで全決定理由を追跡可能にする",
+                        sourceUri: "topic://roundtable-deck-v3/journal.json#p1",
+                        validFrom: "2026-12-26T07:00:00Z",
+                        validTo: nil,
+                        supersededBy: nil,
+                        salience: 0.9
+                    ),
+                    MemoryEventItem(
+                        eventId: "evt-a1",
+                        topicSlug: "roundtable-deck-v3",
+                        roundNo: 2,
+                        memoryTier: "semantic",
+                        actorType: "ai",
+                        actorId: "claude",
+                        provider: "claude",
+                        eventKind: "opinion",
+                        title: "Claude: FTS5 + 日本語部分一致併用",
+                        content: "unicode61単独ではCJKが漏れるためLIKEエスケープ併用を推奨",
+                        sourceUri: "session://claude/b7d1c2a9",
+                        validFrom: "2026-12-26T07:10:00Z",
+                        validTo: nil,
+                        supersededBy: nil,
+                        salience: 0.85
+                    ),
+                    MemoryEventItem(
+                        eventId: "evt-s1",
+                        topicSlug: "roundtable-deck-v3",
+                        roundNo: 2,
+                        memoryTier: "semantic",
+                        actorType: "system",
+                        actorId: "consensus",
+                        provider: "",
+                        eventKind: "decision",
+                        title: "[unanimous_auto] Spec v2 採用",
+                        content: "全席一致・blocking質問0件のため自動採用",
+                        sourceUri: "topic://roundtable-deck-v3/specs/spec_v2.md",
+                        validFrom: "2026-12-26T07:20:00Z",
+                        validTo: nil,
+                        supersededBy: nil,
+                        salience: 0.95
+                    )
+                ],
+                decisions: [
+                    DecisionRecordItem(
+                        decisionId: "dec-1",
+                        topicSlug: "roundtable-deck-v3",
+                        decisionKind: "prototype_win",
+                        decidedByType: "system",
+                        decidedById: "consensus",
+                        summary: "記憶検索エンジンに FTS5+LIKE を採用",
+                        rationale: "日本語検索テスト通過が案Bのみ（score=95, 11ms）",
+                        adoptedFromActors: ["claude", "codex"],
+                        evidenceUris: ["conflict://roundtable-deck-v3/conf-1"],
+                        reversible: true,
+                        createdAt: "2026-12-26T07:18:00Z"
+                    )
+                ],
+                conflicts: [
+                    ConflictCardItem(
+                        conflictId: "conf-1",
+                        topicSlug: "roundtable-deck-v3",
+                        title: "日本語検索方式の選定",
+                        conflictKind: "design",
+                        status: "prototyping",
+                        prototypes: [
+                            PrototypeBenchmarkItem(id: "p1", label: "FTS5のみ", owner: "grok", passed: false, score: 62, latencyMs: 5, notes: "CJK部分一致で漏れ"),
+                            PrototypeBenchmarkItem(id: "p2", label: "FTS5+LIKE", owner: "claude", passed: true, score: 95, latencyMs: 11, notes: "全テスト合格")
+                        ],
+                        resolutionStrategy: "",
+                        winnerId: nil,
+                        resolutionRationale: nil,
+                        createdAt: "2026-12-26T07:12:00Z"
+                    )
+                ],
+                questions: [
+                    TargetedQuestionItem(
+                        questionId: "q-1",
+                        topicSlug: "roundtable-deck-v3",
+                        fromActorType: "ai",
+                        fromActorId: "claude",
+                        toActorId: "codex",
+                        questionText: "FileLock の粒度と LockTimeout 時 409 返却を確認済みか？",
+                        blocking: true,
+                        status: "open",
+                        answerText: nil,
+                        answeredById: nil,
+                        createdAt: "2026-12-26T07:15:00Z"
+                    )
+                ],
+                ideas: [
+                    ImprovementIdeaItem(
+                        ideaId: "idea-1",
+                        sourceTopicSlug: "roundtable-deck-v3",
+                        actorType: "ai",
+                        actorId: "grok",
+                        provider: "grok",
+                        title: "3案ベンチマーク表の自動生成",
+                        detail: "対立カード作成時に各席の検証用プロトタイプ雛形を自動起票する",
+                        impactScore: 5,
+                        status: "open",
+                        promotedTopicSlug: nil,
+                        createdAt: "2026-12-26T07:16:00Z"
+                    ),
+                    ImprovementIdeaItem(
+                        ideaId: "idea-2",
+                        sourceTopicSlug: "roundtable-deck-v3",
+                        actorType: "ai",
+                        actorId: "claude",
+                        provider: "claude",
+                        title: "Sleep統合サマリを朝の通知に添付",
+                        detail: "異分野エッジが見つかった話題を朝レポートで強調表示",
+                        impactScore: 4,
+                        status: "promoted",
+                        promotedTopicSlug: "sleep-digest",
+                        createdAt: "2026-12-26T07:17:00Z"
+                    )
+                ],
+                actorCounts: ["human": 1, "ai": 1, "system": 1]
+            ),
+            consensus: ConsensusSummaryItem(
+                stage: "prototype_arena",
+                autoProceed: false,
+                unanimous: false,
+                agreeActors: ["claude", "codex"],
+                dissentActors: ["grok"],
+                recommendedAction: "設計トレードオフとして最大 3 案を試作し、スコアとレイテンシ実測で比較してください。",
+                rationale: "同意(2.3) vs 別案(0.95)。prototype_arena で実測決着を推奨。",
+                requiresChair: false
+            ),
+            aiProfiles: [
+                AIProviderProfileItem(provider: "codex", displayName: "Codex", shortBadge: "堅牢実装", strengths: ["原則準拠の実装"], preferredRoles: ["implement"], consensusWeight: 1.15, notes: ""),
+                AIProviderProfileItem(provider: "claude", displayName: "Claude", shortBadge: "創造設計", strengths: ["設計・構造化"], preferredRoles: ["design"], consensusWeight: 1.15, notes: ""),
+                AIProviderProfileItem(provider: "antigravity", displayName: "Antigravity", shortBadge: "総合統合", strengths: ["統合・検証"], preferredRoles: ["orchestrate"], consensusWeight: 1.0, notes: ""),
+                AIProviderProfileItem(provider: "grok", displayName: "Grok", shortBadge: "高速調査", strengths: ["検索・逆張り"], preferredRoles: ["research"], consensusWeight: 0.95, notes: "")
+            ],
+            statechartMermaid: nil
         )
     }
 }
