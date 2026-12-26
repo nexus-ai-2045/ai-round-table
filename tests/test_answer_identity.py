@@ -7,6 +7,8 @@ import threading
 import pytest
 
 from roundtable import deck_bridge
+from roundtable.journal import Journal
+from roundtable.paths import ensure_topic
 from roundtable.roundtable_os import bind_seat_session, create_topic_workspace
 from roundtable.seat_adapters import AdapterHealth, AdapterRegistry, DispatchReceipt, PreflightUnavailableError, UsageHint
 from roundtable.session_collector import collect_topic_responses
@@ -122,6 +124,46 @@ def test_request_queued_while_claude_is_busy_is_found(tmp_path):
     chat.add({"type": "user", "message": {"content": [{"type": "tool_result", "content": "x"}]}})
     chat.say("assistant", "依頼への回答です")
     assert _collect(root, tmp_path)["collected"][0]["summary"] == "依頼への回答です"
+
+
+@pytest.mark.parametrize("provider", ["claude", "codex"])
+def test_words_said_while_still_working_are_not_the_answer(tmp_path, provider):
+    root, adapter, chat = _topic(tmp_path, provider), _Adapter(provider), _Chat(tmp_path, provider)
+    _send(root, adapter)
+
+    def working(text):
+        if provider == "claude":
+            chat.add({"type": "assistant", "message": {"stop_reason": "tool_use", "content": [{"type": "text", "text": text}]}})
+        else:
+            chat.add({"type": "response_item", "payload": {"type": "message", "role": "assistant", "phase": "commentary",
+                                                           "content": [{"type": "output_text", "text": text}]}})
+
+    if provider == "claude":
+        chat.add({"type": "attachment", "attachment": {"type": "queued_command", "prompt": adapter.sent[0][1]}})
+    else:
+        chat.say("user", adapter.sent[0][1])
+    working("前の作業を続けています")
+    assert _collect(root, tmp_path)["collected"] == []
+    chat.say("assistant", "前の作業が終わりました")
+    working("依頼の作業を始めます")
+    assert _collect(root, tmp_path)["collected"] == []
+    chat.say("assistant", "依頼への回答です")
+    assert _collect(root, tmp_path)["collected"][0]["rawExcerpt"] == "依頼への回答です"
+
+
+def test_newer_request_made_outside_deck_ends_the_old_link(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.say("user", adapter.sent[0][1])
+    chat.say("assistant", "Deck の依頼への回答です")
+    _collect(root, tmp_path)
+    assert _session(root)["collectedCount"] == 1
+    Journal.load(ensure_topic(root, "t1")).new_invocation("claude", 1)
+    assert _session(root)["collectedCount"] == 0
+    chat.say("user", "コマンドから送った新しい依頼")
+    chat.say("assistant", "新しい依頼への回答です")
+    got = _collect(root, tmp_path)["collected"][0]
+    assert (got["rawExcerpt"], got["requestId"]) == ("新しい依頼への回答です", None)
 
 
 def test_answer_without_a_sent_request_is_kept_but_marked(tmp_path):
