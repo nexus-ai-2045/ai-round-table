@@ -31,7 +31,6 @@ from .consensus import (
 )
 from .filelock import FileLock, LockTimeout
 from .ledger import LedgerError
-from .mcp_bridge import NexusMemoryGraphBridge, SqlewSyncBridge
 from .memory_db import (
     add_prototype_benchmark,
     adopt_decision_id,
@@ -577,9 +576,8 @@ def enqueue_deck_dispatch(
     payload: dict[str, Any],
     *,
     registry: AdapterRegistry | None = None,
-    nmg_bridge: NexusMemoryGraphBridge | None = None,
 ) -> dict[str, Any]:
-    """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録・実送信する。"""
+    """左パネルからの1セッション入力を neku_mode 展開＋Adapter安全縮退で記録・実送信する。"""
     raw_slug = str(payload.get("topicSlug") or "").strip()
     prompt = str(payload.get("prompt") or "").strip()
     mode = str(payload.get("mode") or "設計").strip()
@@ -602,8 +600,6 @@ def enqueue_deck_dispatch(
         return {"ok": False, "status_code": 400, "message": "送信可能な AI 席が指定されていません（Chrome は除外）"}
 
     reg = registry or AdapterRegistry()
-    nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
-    knowledge = nmg.search_knowledge(prompt[:200])
 
     tdir = topic_dir(root, slug)
     thread_refs: dict[str, str] = {}
@@ -732,8 +728,6 @@ def enqueue_deck_dispatch(
         "pstack_flow": plan["pstack_flow"],
         "require_decision_gate": plan["require_decision_gate"],
         "require_ael_check": plan["require_ael_check"],
-        "external_knowledge_status": knowledge.status,
-        "external_refs": knowledge.hits,
         "prompt": prompt,
         "providers": clean_providers,
         "role_packets": plan["packets"],
@@ -815,13 +809,9 @@ def make_handler(
     root: Path,
     *,
     registry: AdapterRegistry | None = None,
-    nmg_bridge: NexusMemoryGraphBridge | None = None,
-    sqlew_bridge: SqlewSyncBridge | None = None,
     auth_token: str | None = None,
 ) -> type[BaseHTTPRequestHandler]:
     reg = registry or AdapterRegistry()
-    nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
-    sqlew = sqlew_bridge or SqlewSyncBridge(endpoint=None)
     expected_token = auth_token or ""
 
     class DeckBridgeHandler(BaseHTTPRequestHandler):
@@ -1074,7 +1064,7 @@ def make_handler(
 
             if self.path == "/api/dispatch":
                 try:
-                    result = enqueue_deck_dispatch(root, payload, registry=reg, nmg_bridge=nmg)
+                    result = enqueue_deck_dispatch(root, payload, registry=reg)
                     status_code = 200 if result["ok"] else int(result.get("status_code") or 400)
                     self._send_json(status_code, result)
                 except (LedgerError, LockTimeout) as exc:
@@ -1093,7 +1083,6 @@ def make_handler(
                         rejected_alternatives=payload.get("rejectedAlternatives") or [],
                         constraints=payload.get("constraints") or [],
                     )
-                    sync_res = sqlew.sync_decision(record)
                     repo_specs: list[dict[str, Any]] = []
                     jp = topic_dir(root, validate_slug(slug)) / "journal.json"
                     if jp.exists():
@@ -1113,7 +1102,6 @@ def make_handler(
                     self._send_json(200, {
                         "ok": True,
                         "decision": record,
-                        "sqlew": sync_res,
                         "ael": ael_res,
                     })
                 except (LedgerError, LockTimeout) as exc:
