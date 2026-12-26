@@ -278,9 +278,14 @@ def run_differential_real_code_checks() -> list[dict[str, Any]]:
 
         root = tmp_dir / "git-root"
         roundtable_os.create_topic_workspace(root, slug="fv-topic", title="形式検証", repos=["repo-a"], providers=["claude", "codex"])
+        def reviewed(slug: str, **extra: Any) -> dict[str, Any]:
+            payload = {"topicSlug": slug, "prompt": "p", "providers": ["claude"]}
+            shown = deck_bridge.preview_deck_dispatch(root, payload)
+            return {**payload, "dryRun": False, "reviewedDigest": shown["reviewedDigest"], **extra}
+
         disp = deck_bridge.enqueue_deck_dispatch(
             root,
-            {"topicSlug": "fv-topic", "prompt": "p", "providers": ["claude"], "dryRun": False},
+            reviewed("fv-topic"),
             registry=reg,
         )
         if disp.get("deliveryUnknownCount") != 1:
@@ -329,7 +334,7 @@ def run_differential_real_code_checks() -> list[dict[str, Any]]:
         roundtable_os.create_topic_workspace(root, slug="fv-claim", title="予約検証", repos=["repo-a"], providers=["claude"])
         deck_bridge.enqueue_deck_dispatch(
             root,
-            {"topicSlug": "fv-claim", "prompt": "p", "providers": ["claude"], "dryRun": False, "idempotencyKey": "idem-fv-1"},
+            reviewed("fv-claim", idempotencyKey="idem-fv-1"),
             registry=seat_adapters.AdapterRegistry(adapters={"claude": _ClaimCheckAdapter()}),
         )
         if claim_seen_before_send != [True]:
@@ -339,7 +344,7 @@ def run_differential_real_code_checks() -> list[dict[str, Any]]:
             })
         dup = deck_bridge.enqueue_deck_dispatch(
             root,
-            {"topicSlug": "fv-claim", "prompt": "p", "providers": ["claude"], "dryRun": False, "idempotencyKey": "idem-fv-1"},
+            reviewed("fv-claim", idempotencyKey="idem-fv-1"),
             registry=seat_adapters.AdapterRegistry(adapters={"claude": _ClaimCheckAdapter()}),
         )
         if dup.get("ok") or dup.get("status_code") != 409 or len(claim_seen_before_send) != 1:

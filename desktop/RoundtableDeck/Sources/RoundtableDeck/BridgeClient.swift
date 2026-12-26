@@ -7,6 +7,18 @@ struct BridgeDispatchPayload: Codable, Sendable {
     let providers: [String]
     var dryRun: Bool = true
     var idempotencyKey: String? = nil
+    var reviewedDigest: String? = nil
+}
+
+struct BridgeDispatchPreview: Codable, Sendable {
+    struct Recipient: Codable, Sendable {
+        let provider: String
+        let threadRef: String?
+        let instruction: String
+    }
+
+    let recipients: [Recipient]
+    let reviewedDigest: String
 }
 
 struct BridgeDispatchResult: Codable, Sendable {
@@ -274,6 +286,22 @@ final class BridgeClient: Sendable {
             return decoded.sessions
         } catch {
             return []
+        }
+    }
+
+    /// 実送信の前に人が確かめる宛先と全文を取る。何も書き込まず、何も送らない。
+    func previewDispatch(_ payload: BridgeDispatchPayload) async -> BridgeDispatchPreview? {
+        var req = URLRequest(url: baseURL.appendingPathComponent("api/dispatch-preview"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
+        do {
+            req.httpBody = try JSONEncoder().encode(payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try JSONDecoder().decode(BridgeDispatchPreview.self, from: data)
+        } catch {
+            return nil
         }
     }
 

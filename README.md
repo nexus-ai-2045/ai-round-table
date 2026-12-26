@@ -15,8 +15,8 @@ API キー不要で、普段使っている AI アプリ（Antigravity / Claude 
 
 - **Roundtable Deck（macOS ネイティブ GUI / SwiftUI + AppKit）**: 左 50% に話題・参加席・回答要点・採用判断ゲートを統合し、右側に各 AI アプリの実ウィンドウや該当チャットを切替・スナップします。
 - **外部 Git ROOT が唯一の正本（SSOT）**: `minutes/<slug>/` の `journal.json` / `seats.json` / `specs/spec_vN.md` / `learning_notes.md` をすべて `FileLock` + `ledger.commit` で管理し、製品リポジトリを汚しません。
-- **安全な実送信と二重送信防止**: 既定は `準備のみ`（`dryRun=true`）。`実送信` は送信前に `journal.json` へ予約 claim を commit（`ClaimBeforeSend`）、同一 `idempotencyKey` の二重送信を HTTP `409` で拒否（`AtMostOneSend`）、送達不明（`DeliveryUnknownError`）は絶対に自動再送・自動縮退せず送達確認ゲートで停止します。
-- **ローカル自動収集・正直な残量表示**: Claude / Codex / Antigravity のローカル JSONL を read-only で自動発見・要点収集します。残量は未取得を `0%` に丸めず `--` で表示し、`quota`（利用枠）と `context`（文脈窓）を明確に区別します。
+- **安全な実送信と二重送信防止**: 既定は `準備のみ`（`dryRun=true`）。`実送信` は、確認画面で見せた宛先・本文と送る内容が一致した時だけ進み（`reviewedDigest`、違えば HTTP `409`）、送信前に `journal.json` へ予約 claim を commit（`ClaimBeforeSend`）、同一 `idempotencyKey` の二重送信を HTTP `409` で拒否（`AtMostOneSend`）、送達不明（`DeliveryUnknownError`）は絶対に自動再送・自動縮退せず送達確認ゲートで停止します。
+- **ローカル自動収集・正直な残量表示**: Claude / Codex / Antigravity のローカル JSONL を read-only で自動発見・要点収集します。送った依頼がある席は、本文の末尾に付けた依頼 ID の後の回答だけを数えます。残量は未取得を `0%` に丸めず `--` で表示し、`quota`（利用枠）と `context`（文脈窓）を明確に区別します。
 - **複数リポ `.ael/` 厳格集約**: 1 話題に紐付く複数リポジトリを並列検査し、未構成・失敗・dirty を区別して集約します。
 - **Provenance-First 記憶DB（SQLite + FTS5 + 日本語部分一致 + Bi-temporal）**: `human` / `ai` / `system` の厳密分離、理由・根拠 URI 必須の決定来歴、非破壊の履歴置換、Sleep 統合エッジ生成を提供します。
 - **合議エンジン・3案比較・名指し質問・アイデア昇格**: 未回答の `blocking` 質問がある間は自動進行を停止し、全席一致のみ自動採用可能。設計対立は最大 3 案の試作ベンチマークで比較でき、`改善案:` はワンクリックで次議題へ昇格できます。全体図は [アーキテクチャ & 状態遷移図](docs/ARCHITECTURE_STATECHART.md) を参照してください。
