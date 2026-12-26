@@ -166,6 +166,91 @@ def test_newer_request_made_outside_deck_ends_the_old_link(tmp_path):
     assert (got["rawExcerpt"], got["requestId"]) == ("新しい依頼への回答です", None)
 
 
+def _peer(text):
+    """待機中の Claude 席へ送った依頼が、会話記録に残る形。"""
+    wrapped = '<cross-session-message from-name="AI Round Table">\n' + text.replace("<", "&lt;") + "\n</cross-session-message>"
+    return {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+            "message": {"role": "user", "content": "Another Claude session sent a message:\n" + wrapped + "\n\n案内文"}}
+
+
+def test_request_delivered_to_an_idle_claude_seat_is_found(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.say("assistant", "依頼への回答です")
+    chat.add(_peer("別のセッションからの連絡"))
+    chat.say("assistant", "連絡への返事です")
+    assert [c["rawExcerpt"] for c in _collect(root, tmp_path)["collected"]] == ["依頼への回答です"]
+
+
+CLAUDE_MACHINE = [
+    {"type": "user", "origin": {"kind": "task-notification"}, "message": {"content": "<task-notification>x</task-notification>"}},
+    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "task-notification"}, "prompt": "<task-notification>x"}},
+    {"type": "user", "isCompactSummary": True, "message": {"content": "This session is being continued"}},
+    {"type": "user", "isMeta": True, "origin": {"kind": "peer"},
+     "message": {"content": 'Another Claude session sent a message:\n<agent-message from="a1">子の報告</agent-message>'}},
+    {"type": "attachment", "attachment": {"type": "queued_command", "origin": {"kind": "peer"}, "prompt": '<agent-message from="a1">子の報告'}},
+]
+CODEX_MACHINE = [
+    {"type": "response_item", "payload": {"role": "user", "content": [{"type": "input_text", "text": t}]}}
+    for t in ("<subagent_notification>x", "<send_user_message_question_reply>はい", "<skill>x")
+]
+
+
+@pytest.mark.parametrize("provider,record", [("claude", r) for r in CLAUDE_MACHINE] + [("codex", r) for r in CODEX_MACHINE])
+def test_machine_notices_do_not_end_the_request(tmp_path, provider, record):
+    root, adapter, chat = _topic(tmp_path, provider), _Adapter(provider), _Chat(tmp_path, provider)
+    _send(root, adapter)
+    chat.say("user", adapter.sent[0][1])
+    chat.add(record)
+    chat.say("assistant", "調査を裏で始めました")
+    chat.add(record)
+    chat.say("assistant", "最終回答です")
+    assert _collect(root, tmp_path)["collected"][0]["rawExcerpt"] == "最終回答です"
+
+
+def test_answer_rejected_by_a_stop_hook_is_not_collected(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.say("assistant", "差し戻された回答です")
+    chat.add({"type": "user", "isMeta": True, "message": {"content": "Stop hook feedback:\n直して"}})
+    assert _collect(root, tmp_path)["collected"] == []
+
+
+@pytest.mark.parametrize("quote", ["さっきの {} とは別件です", "{}\nとは別件です", "別件です\n\n{}"])
+def test_quoting_the_request_id_does_not_move_the_answer(tmp_path, quote):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    marker = adapter.sent[0][1].splitlines()[-1]
+    chat.say("user", quote.format(marker) if not quote.endswith("{}") else "前置き " + marker)
+    chat.say("assistant", "依頼が届く前の話です")
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.say("assistant", "依頼への回答です")
+    chat.say("user", quote.format(marker))
+    chat.say("assistant", "別件への回答です")
+    assert _collect(root, tmp_path)["collected"][0]["rawExcerpt"] == "依頼への回答です"
+
+
+def test_unsent_second_request_does_not_keep_the_first_answer_as_current(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.say("assistant", "1回目の回答です")
+    _collect(root, tmp_path)
+    assert _session(root)["collectedCount"] == 1
+    _send(root, _Adapter("claude", reject=True), "2回目の依頼")
+    assert _session(root)["collectedCount"] == 0
+
+
+def test_text_that_cannot_be_sent_is_refused_before_anything_is_written(tmp_path):
+    root = _topic(tmp_path, "claude")
+    bad = {"topicSlug": "t1", "prompt": "\ud800", "providers": ["claude"]}
+    assert deck_bridge.preview_deck_dispatch(root, bad)["ok"] is False
+    ok = {**bad, "prompt": "p", "dryRun": False, "reviewedDigest": "\ud800"}
+    assert deck_bridge.enqueue_deck_dispatch(root, ok)["status_code"] == 409
+
+
 def test_answer_without_a_sent_request_is_kept_but_marked(tmp_path):
     root, chat = _topic(tmp_path, "claude"), _Chat(tmp_path, "claude")
     chat.say("assistant", "手で頼んだ回答です")
