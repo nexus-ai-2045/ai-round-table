@@ -214,6 +214,18 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             sem.signal()
             return
         }
+        guard let cAutoRes = await client.postJSON(path: "api/consensus/evaluate", object: [
+            "topicSlug": slug,
+            "allowAutoAdopt": false,
+            "opinions": [
+                ["seatId": "s-claude", "provider": "claude", "summary": "同意します", "stance": "agree"],
+                ["seatId": "s-codex", "provider": "codex", "summary": "LGTM 承認", "stance": "agree"]
+            ]
+        ]), let cAuto = cAutoRes["consensus"] as? [String: Any], (cAuto["autoProceed"] as? Bool) == true else {
+            fputs("BRIDGE_E2E_FAIL: unanimous autoProceed check failed\n", stderr)
+            sem.signal()
+            return
+        }
         guard let confRes = await client.postJSON(path: "api/conflicts/open", object: [
             "topicSlug": slug, "title": "E2E検索方式", "conflictKind": "design", "positions": []
         ]), let cObj = confRes["conflict"] as? [String: Any], let confId = cObj["conflictId"] as? String else {
@@ -228,12 +240,32 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             sem.signal()
             return
         }
+        guard let ideaRes = await client.postJSON(path: "api/ideas/record", object: [
+            "topicSlug": slug, "actorType": "ai", "actorId": "grok", "provider": "grok",
+            "title": "E2E改善案", "detail": "テスト自動改善", "impactScore": 4
+        ]), let ideaObj = ideaRes["idea"] as? [String: Any], let ideaId = ideaObj["ideaId"] as? String else {
+            fputs("BRIDGE_E2E_FAIL: ideas/record failed\n", stderr)
+            sem.signal()
+            return
+        }
+        let promoOK = await client.postSimple(
+            path: "api/ideas/promote",
+            payload: BridgePromoteIdeaPayload(ideaId: ideaId, newTopicSlug: "e2e-promoted-idea", newTopicTitle: "E2E改善案")
+        )
+        guard promoOK else {
+            fputs("BRIDGE_E2E_FAIL: ideas/promote failed\n", stderr)
+            sem.signal()
+            return
+        }
         print("BRIDGE_E2E_PASSED: slug=\(slug) adapters=\(adapters.adapters.count) all_endpoints=ALL_OK")
         box.code = 0
         sem.signal()
     }
 
-    _ = sem.wait(timeout: .now() + 8.0)
+    if sem.wait(timeout: .now() + 30.0) == .timedOut {
+        fputs("BRIDGE_E2E_FAIL: timed out after 30s\n", stderr)
+        return 1
+    }
     return box.code
 }
 
@@ -260,12 +292,17 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
         merged.activeRightProvider = current.activeRightProvider
         merged.selectedChromeProfile = current.selectedChromeProfile
         merged.selectedProviderFilter = current.selectedProviderFilter
-        let targetSlug = preferredSlug ?? current.activeSession?.slug
+        let oldSlug = current.activeSession?.slug
+        let targetSlug = preferredSlug ?? oldSlug
         if let slug = targetSlug, let matched = merged.sessions.first(where: { $0.slug == slug }) {
             merged.activeSessionId = matched.id
             if current.selectedRepoFilter == "すべてのリポジトリ" || matched.repos.contains(current.selectedRepoFilter) {
                 merged.selectedRepoFilter = current.selectedRepoFilter
             }
+        }
+        if merged.activeSession?.slug != oldSlug {
+            viewModel.topicDetail = nil
+            viewModel.memorySearchResults = nil
         }
         viewModel.state = merged
     }
@@ -343,6 +380,12 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                     if ok, let live = await self.bridge.fetchState(activeSlug: safeSlug), !live.sessions.isEmpty {
                         self.applyLiveState(live, to: viewModel, preferredSlug: safeSlug)
+                        if viewModel.showDetailDrawer {
+                            let fetched = await self.bridge.fetchTopicDetail(slug: safeSlug)
+                            if viewModel.state.activeSession?.slug == safeSlug {
+                                viewModel.topicDetail = fetched
+                            }
+                        }
                         viewModel.state.magnetStatusText = "新規話題を作成: \(title)"
                     } else {
                         viewModel.state.magnetStatusText = ok ? "新規話題を作成しました" : "ブリッジ未接続のためローカル待機"
@@ -556,10 +599,12 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             viewModel.topicDetail = fetched
                         }
                         viewModel.state.magnetStatusText = "@\(toActor) へ質問を登録"
+                    } else {
+                        viewModel.state.magnetStatusText = "質問の登録に失敗しました"
                     }
                 }
             },
-            onAnswerQuestion: { [weak self] qid, answerText, byActor in
+            onAnswerQuestion: { [weak self] qid, answerText, _ in
                 guard let self else { return }
                 let slug = viewModel.state.activeSession?.slug ?? ""
                 Task { @MainActor in
@@ -573,6 +618,8 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             viewModel.topicDetail = fetched
                         }
                         viewModel.state.magnetStatusText = "質問への回答を記録しました"
+                    } else {
+                        viewModel.state.magnetStatusText = "回答の記録に失敗しました"
                     }
                 }
             },
@@ -590,13 +637,17 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                             viewModel.topicDetail = fetched
                         }
                         viewModel.state.magnetStatusText = "対立を勝案 \(winnerId) で解決"
+                    } else {
+                        viewModel.state.magnetStatusText = "対立の解決記録に失敗しました"
                     }
                 }
             },
             onPromoteIdea: { [weak self] idea in
                 guard let self else { return }
                 let slug = viewModel.state.activeSession?.slug ?? ""
-                let newSlug = normalizeTopicSlug(idea.title)
+                let suffix = String(idea.ideaId.lowercased().filter { $0.isASCII && ($0.isLetter || $0.isNumber) }.suffix(6))
+                let baseSlug = normalizeTopicSlug(idea.title)
+                let newSlug = suffix.isEmpty ? baseSlug : "\(baseSlug)-\(suffix)"
                 Task { @MainActor in
                     let ok = await self.bridge.postSimple(
                         path: "api/ideas/promote",
@@ -604,12 +655,20 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     )
                     if ok, let live = await self.bridge.fetchState(activeSlug: newSlug), !live.sessions.isEmpty {
                         self.applyLiveState(live, to: viewModel, preferredSlug: newSlug)
+                        if viewModel.showDetailDrawer {
+                            let fetched = await self.bridge.fetchTopicDetail(slug: newSlug)
+                            if viewModel.state.activeSession?.slug == newSlug {
+                                viewModel.topicDetail = fetched
+                            }
+                        }
                         viewModel.state.magnetStatusText = "アイデアを新規話題へ昇格: \(idea.title)"
                     } else if ok {
                         let fetched = await self.bridge.fetchTopicDetail(slug: slug)
                         if viewModel.state.activeSession?.slug == slug {
                             viewModel.topicDetail = fetched
                         }
+                    } else {
+                        viewModel.state.magnetStatusText = "アイデア昇格に失敗（slug衝突またはブリッジを確認）"
                     }
                 }
             }

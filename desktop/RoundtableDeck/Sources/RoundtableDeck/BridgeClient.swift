@@ -293,6 +293,9 @@ final class BridgeClient: Sendable {
             items.append(URLQueryItem(name: "actor_type", value: at))
         }
         comps?.queryItems = items
+        if let rawQ = comps?.percentEncodedQuery {
+            comps?.percentEncodedQuery = rawQ.replacingOccurrences(of: "+", with: "%2B")
+        }
         guard let url = comps?.url else { return nil }
         var req = URLRequest(url: url)
         req.timeoutInterval = 3.0

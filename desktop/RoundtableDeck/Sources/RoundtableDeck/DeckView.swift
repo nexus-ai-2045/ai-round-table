@@ -381,6 +381,7 @@ struct DeckRootView: View {
                         .onTapGesture {
                             viewModel.state.activeSessionId = sess.id
                             viewModel.topicDetail = nil
+                            viewModel.memorySearchResults = nil
                             if let firstThread = sess.threads.first {
                                 viewModel.state.activeRightProvider = firstThread.provider
                             }
@@ -853,7 +854,16 @@ struct DeckRootView: View {
                             }
                         }
                     }
-                    if conf.status != "resolved", let winner = conf.prototypes.filter(\.passed).max(by: { $0.score < $1.score }) {
+                    if conf.status != "resolved",
+                       let winner = conf.prototypes
+                        .filter(\.passed)
+                        .min(by: { a, b in
+                            if a.score != b.score { return a.score > b.score }
+                            let la = a.latencyMs ?? .infinity
+                            let lb = b.latencyMs ?? .infinity
+                            if la != lb { return la < lb }
+                            return a.id < b.id
+                        }) {
                         Button("勝案(\(winner.label))で確定") {
                             onResolveConflict?(conf.conflictId, winner.id, "実測比較スコア \(winner.score) 点で採用")
                         }
@@ -919,7 +929,7 @@ struct DeckRootView: View {
             }
             HStack(spacing: 4) {
                 Picker("", selection: $viewModel.newQuestionTarget) {
-                    ForEach(["codex", "claude", "gemini", "grok"], id: \.self) { p in
+                    ForEach(["antigravity", "claude", "codex", "gemini", "grok", "chatgpt", "cursor"], id: \.self) { p in
                         Text("@\(p)").tag(p)
                     }
                 }
