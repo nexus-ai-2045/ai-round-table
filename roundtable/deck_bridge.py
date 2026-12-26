@@ -290,8 +290,14 @@ _EXPORT_CACHE: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
 
 
 def _topic_signature(tdir: Path) -> tuple[Any, ...]:
-    """export_topic が読む全ファイルの識別情報。symlink への差し替えも変化として出る。"""
+    """export_topic が読む全ファイルの識別情報。symlink への差し替えも変化として出る。
+
+    親フォルダは、無関係な追加で時刻が動くので、差し替えの分かる項目だけを見る。
+    """
     entries: list[Any] = []
+    for parent in tdir.parents:
+        st = parent.lstat()
+        entries.append((st.st_mode, st.st_dev, st.st_ino))
     deliveries = tdir / "deliveries"
     names = sorted(os.listdir(deliveries)) if deliveries.is_dir() else []
     for path in (tdir, tdir / "seats.json", tdir / "journal.json", tdir / "minutes.md",

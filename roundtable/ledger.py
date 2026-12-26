@@ -47,8 +47,15 @@ class LedgerDirtyError(LedgerError):
 def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
     # --no-optional-locks: 読み取り系 (status 等) が index を触って書き手と
     # 競合しないようにする。書き込み系の index.lock 競合は _git_locked が持つ。
+    # 親フォルダへ repo を探しに行ってよいのは、最上位を尋ねる rev-parse だけ。
+    # ほかの呼び出しは確認済みの最上位で動くので、その .git が壊れていたら外側の repo へ
+    # さかのぼらず失敗させる (D13)。
+    env = None
+    if args[0] != "rev-parse":
+        ceilings = [str(Path(cwd).parent), os.environ.get("GIT_CEILING_DIRECTORIES")]
+        env = {**os.environ, "GIT_CEILING_DIRECTORIES": os.pathsep.join(filter(None, ceilings))}
     return subprocess.run(
-        ["git", "--no-optional-locks", "-C", str(cwd), *args],
+        ["git", "--no-optional-locks", "-C", str(cwd), *args], env=env,
         capture_output=True, text=True, encoding="utf-8", errors="replace",
     )
 
@@ -77,8 +84,12 @@ def _plain_root(path: Path) -> Path | None:
     linked worktree / submodule (.git がファイル)、GIT_* 環境変数、core.worktree・
     bare・include のある設定は git に判断を任せる。キャッシュはしない — 実行中に
     repo が消えた場合も毎回気づけるようにするため。
+
+    .git の中身が正常かまでは見ない。壊れていれば、この後の git 呼び出しが `_git` の
+    探索の上限で失敗する。上限はパスの綴りで効くので、区切り文字を含むパスと、
+    実際の綴りと違う (大文字小文字など) パスも git に任せる。
     """
-    if not path.is_dir() or ".git" in path.parts or any(
+    if not path.is_dir() or ".git" in path.parts or os.pathsep in str(path) or any(
         k in os.environ for k in ("GIT_DIR", "GIT_WORK_TREE", "GIT_CEILING_DIRECTORIES")
     ):
         return None
@@ -94,8 +105,20 @@ def _plain_root(path: Path) -> Path | None:
             return None
         if re.search(r"worktree|include|bare(?!\s*=\s*false\b)", config, re.I):
             return None
-        return d
+        return d if _exact_spelling(d) else None
     return None
+
+
+def _exact_spelling(path: Path) -> bool:
+    try:
+        return all(p.name in os.listdir(p.parent) for p in (path, *path.parents) if p.name)
+    except OSError:
+        return False
+
+
+def _ask_git_root(path: Path) -> Path | None:
+    r = _git(path, "rev-parse", "--show-toplevel")
+    return Path(r.stdout.strip()).resolve() if r.returncode == 0 else None
 
 
 def work_tree_root(path: Path) -> Path | None:
@@ -115,13 +138,7 @@ def work_tree_root(path: Path) -> Path | None:
     入口と出口を同じ正規形に揃えることでしか防げない。
     """
     path = Path(path).resolve()
-    plain = _plain_root(path)
-    if plain is not None:
-        return plain
-    r = _git(path, "rev-parse", "--show-toplevel")
-    if r.returncode != 0:
-        return None
-    return Path(r.stdout.strip()).resolve()
+    return _plain_root(path) or _ask_git_root(path)
 
 
 def ensure_git_root(root: Path) -> Path:
@@ -139,7 +156,8 @@ def ensure_git_root(root: Path) -> Path:
     その事故を構造的に塞ぐ (Phase 1 で実際に踏みかけた)。
     """
     root = Path(root).resolve()
-    top = work_tree_root(root)
+    # 議題を作る入口なので、何かを書く前に git 本体へ確かめる (壊れた .git もここで止まる)。
+    top = _ask_git_root(root)
     if top == root:
         return root
     if top is not None and not _ignored_by(top, root):
