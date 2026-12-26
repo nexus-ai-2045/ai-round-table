@@ -3,8 +3,10 @@ import SwiftUI
 
 enum DetailTab: String, CaseIterable, Identifiable, Sendable {
     case spec = "Spec"
-    case handoff = "受渡"
-    case learning = "学習棚"
+    case memory = "記憶・来歴"
+    case conflicts = "対立・質問"
+    case ideas = "アイデア"
+    case handoff = "受渡・学習"
     var id: String { rawValue }
 }
 
@@ -32,6 +34,13 @@ final class DeckViewModel: ObservableObject {
     @Published var handoffScope: String = "roundtable/**"
     @Published var learningTitle: String = ""
     @Published var learningMemo: String = ""
+    @Published var memoryQuery: String = ""
+    @Published var memoryActorFilter: String = "all"
+    @Published var memorySearchResults: [MemoryEventItem]? = nil
+    @Published var newQuestionTarget: String = "codex"
+    @Published var newQuestionText: String = ""
+    @Published var newQuestionBlocking: Bool = true
+    @Published var answerDrafts: [String: String] = [:]
 
     init(state: DeckState, chromeProfiles: [ChromeProfileInfo] = ChromeProfileDiscovery.loadLocalProfiles()) {
         self.state = state
@@ -72,6 +81,13 @@ struct DeckRootView: View {
     var onRecordLearning: ((String, String, String) -> Void)?
     var onCopyPrompt: ((String) -> Void)?
     var onPickRepoFolder: (() -> RepoSpecItem?)?
+    var onEvaluateConsensus: ((Bool) -> Void)?
+    var onSearchMemory: ((String, String) -> Void)?
+    var onConsolidateMemory: (() -> Void)?
+    var onAskQuestion: ((String, String, Bool) -> Void)?
+    var onAnswerQuestion: ((String, String, String) -> Void)?
+    var onResolveConflict: ((String, String, String) -> Void)?
+    var onPromoteIdea: ((ImprovementIdeaItem) -> Void)?
 
     private var state: DeckState { viewModel.state }
 
@@ -535,6 +551,44 @@ struct DeckRootView: View {
                         .foregroundColor(Color(red: 0.55, green: 0.90, blue: 0.65))
                 }
             }
+
+            // 合議状態レール（Consensus State Strip）
+            if let cons = viewModel.topicDetail?.consensus {
+                HStack(spacing: 6) {
+                    Text(cons.stageLabel)
+                        .font(.system(size: 9, weight: .bold))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(cons.autoProceed ? Color.green.opacity(0.24) : (cons.requiresChair ? Color.orange.opacity(0.24) : Color.cyan.opacity(0.20)))
+                        .foregroundColor(cons.autoProceed ? Color(red: 0.55, green: 0.92, blue: 0.68) : (cons.requiresChair ? .orange : .cyan))
+                        .clipShape(Capsule())
+                        .fixedSize()
+                    Text(cons.recommendedAction)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.white.opacity(0.76))
+                        .lineLimit(1)
+                    Spacer(minLength: 4)
+                    Button("合議判定") {
+                        onEvaluateConsensus?(false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.top, 2)
+            } else {
+                HStack(spacing: 6) {
+                    Text("合議ステータス未読込")
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.white.opacity(0.45))
+                    Spacer()
+                    Button("合議判定") {
+                        onEvaluateConsensus?(false)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.top, 1)
+            }
         }
         .padding(10)
         .background(bgCard)
@@ -547,26 +601,32 @@ struct DeckRootView: View {
 
     private func detailDrawerCard(_ session: RoundtableSession) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 5) {
-                ForEach(DetailTab.allCases) { tab in
-                    let active = (viewModel.detailTab == tab)
-                    Button {
-                        viewModel.detailTab = tab
-                    } label: {
-                        Text(tab.rawValue)
-                            .font(.system(size: 10, weight: active ? .bold : .medium))
-                            .foregroundColor(active ? .white : .white.opacity(0.65))
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 3.5)
-                            .background(active ? Color.blue.opacity(0.35) : Color.white.opacity(0.05))
-                            .clipShape(RoundedRectangle(cornerRadius: 5))
+            HStack(spacing: 4) {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 4) {
+                        ForEach(DetailTab.allCases) { tab in
+                            let active = (viewModel.detailTab == tab)
+                            Button {
+                                viewModel.detailTab = tab
+                            } label: {
+                                Text(tab.rawValue)
+                                    .font(.system(size: 9.5, weight: active ? .bold : .medium))
+                                    .foregroundColor(active ? .white : .white.opacity(0.72))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                                    .padding(.horizontal, 7)
+                                    .padding(.vertical, 3.5)
+                                    .background(active ? Color.blue.opacity(0.38) : Color.white.opacity(0.06))
+                                    .clipShape(RoundedRectangle(cornerRadius: 5))
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
-                    .buttonStyle(.plain)
                 }
-                Spacer()
                 if let stale = viewModel.topicDetail?.staleCount, stale > 0 {
-                    Text("版ズレ \(stale)")
-                        .font(.system(size: 9, weight: .bold))
+                    Text("版ズレ\(stale)")
+                        .font(.system(size: 8.5, weight: .bold))
+                        .fixedSize()
                         .padding(.horizontal, 5)
                         .padding(.vertical, 2)
                         .background(Color.orange.opacity(0.24))
@@ -595,6 +655,16 @@ struct DeckRootView: View {
                             .font(.system(size: 10))
                             .foregroundColor(.white.opacity(0.55))
                     }
+
+                case .memory:
+                    memoryTabContent(detail)
+
+                case .conflicts:
+                    conflictsAndQuestionsTabContent(session, detail: detail)
+
+                case .ideas:
+                    ideasTabContent(detail)
+
                 case .handoff:
                     ForEach(detail.handoffs.prefix(3)) { h in
                         HStack {
@@ -627,7 +697,7 @@ struct DeckRootView: View {
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
                     }
-                case .learning:
+                    Divider().background(borderSubtle)
                     ForEach(detail.learningCards.prefix(4)) { c in
                         HStack(spacing: 6) {
                             Image(systemName: c.status == "understood" ? "checkmark.circle.fill" : "bookmark.fill")
@@ -675,6 +745,255 @@ struct DeckRootView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9))
     }
 
+    @ViewBuilder
+    private func memoryTabContent(_ detail: TopicDetailResponse) -> some View {
+        let counts = detail.memory?.actorCounts ?? [:]
+        HStack(spacing: 6) {
+            TextField("記憶を横断検索（日本語OK）...", text: $viewModel.memoryQuery)
+                .textFieldStyle(.plain)
+                .font(.system(size: 10))
+                .padding(5)
+                .background(Color.black.opacity(0.25))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            Button("検索") {
+                onSearchMemory?(viewModel.memoryQuery, viewModel.memoryActorFilter)
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+            Button("Sleep統合") {
+                onConsolidateMemory?()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.mini)
+        }
+        HStack(spacing: 5) {
+            ForEach([("all", "すべて"), ("human", "人間(\(counts["human"] ?? 0))"), ("ai", "AI(\(counts["ai"] ?? 0))"), ("system", "自動(\(counts["system"] ?? 0))")], id: \.0) { key, label in
+                let sel = viewModel.memoryActorFilter == key
+                Button(label) {
+                    viewModel.memoryActorFilter = key
+                    if !viewModel.memoryQuery.isEmpty {
+                        onSearchMemory?(viewModel.memoryQuery, key)
+                    }
+                }
+                .font(.system(size: 9, weight: sel ? .bold : .regular))
+                .padding(.horizontal, 6)
+                .padding(.vertical, 2)
+                .background(sel ? Color.cyan.opacity(0.28) : Color.white.opacity(0.06))
+                .foregroundColor(sel ? .white : .white.opacity(0.7))
+                .clipShape(Capsule())
+                .buttonStyle(.plain)
+            }
+        }
+        let baseEvents = viewModel.memorySearchResults ?? (detail.memory?.events ?? [])
+        let filtered = baseEvents.filter { viewModel.memoryActorFilter == "all" || $0.actorType == viewModel.memoryActorFilter }
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(filtered.prefix(4)) { ev in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        Text(ev.actorType == "human" ? "人間" : (ev.actorType == "ai" ? "AI:\(ev.provider.isEmpty ? ev.actorId : ev.provider)" : "自動"))
+                            .font(.system(size: 8.5, weight: .bold))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 1)
+                            .background(ev.actorType == "human" ? Color.orange.opacity(0.24) : (ev.actorType == "ai" ? Color.blue.opacity(0.25) : Color.green.opacity(0.24)))
+                            .foregroundColor(ev.actorType == "human" ? .orange : (ev.actorType == "ai" ? .cyan : Color(red: 0.55, green: 0.92, blue: 0.68)))
+                            .clipShape(RoundedRectangle(cornerRadius: 3))
+                        Text(ev.title)
+                            .font(.system(size: 10, weight: .semibold))
+                            .lineLimit(1)
+                    }
+                    Text(ev.content)
+                        .font(.system(size: 9.5))
+                        .foregroundColor(.white.opacity(0.75))
+                        .lineLimit(1)
+                    Text(ev.sourceUri)
+                        .font(.system(size: 8.5, design: .monospaced))
+                        .foregroundColor(.white.opacity(0.45))
+                        .lineLimit(1)
+                }
+                .padding(5)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .background(Color.black.opacity(0.20))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func conflictsAndQuestionsTabContent(_ session: RoundtableSession, detail: TopicDetailResponse) -> some View {
+        let conflicts = detail.memory?.conflicts ?? []
+        let questions = detail.memory?.questions ?? []
+        if !conflicts.isEmpty {
+            ForEach(conflicts.prefix(2)) { conf in
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack {
+                        Text("対立: \(conf.title)")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundColor(.orange)
+                            .lineLimit(1)
+                        Spacer()
+                        Text(conf.status)
+                            .font(.system(size: 8.5, weight: .semibold))
+                            .foregroundColor(.white.opacity(0.65))
+                    }
+                    ForEach(conf.prototypes.prefix(3)) { p in
+                        HStack(spacing: 5) {
+                            Image(systemName: p.passed ? "checkmark.circle.fill" : "xmark.circle.fill")
+                                .font(.system(size: 9))
+                                .foregroundColor(p.passed ? .green : .red)
+                            Text("\(p.label) (\(p.owner))")
+                                .font(.system(size: 9.5))
+                                .lineLimit(1)
+                            Spacer()
+                            Text(String(format: "%.0f点", p.score))
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            if let ms = p.latencyMs {
+                                Text(String(format: "%.0fms", ms))
+                                    .font(.system(size: 8.5, design: .monospaced))
+                                    .foregroundColor(.white.opacity(0.55))
+                            }
+                        }
+                    }
+                    if conf.status != "resolved", let winner = conf.prototypes.filter(\.passed).max(by: { $0.score < $1.score }) {
+                        Button("勝案(\(winner.label))で確定") {
+                            onResolveConflict?(conf.conflictId, winner.id, "実測比較スコア \(winner.score) 点で採用")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.orange)
+                        .controlSize(.mini)
+                    }
+                }
+                .padding(6)
+                .background(Color.orange.opacity(0.08))
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+            }
+        }
+        VStack(alignment: .leading, spacing: 4) {
+            ForEach(questions.prefix(3)) { q in
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 4) {
+                        if q.blocking && q.status == "open" {
+                            Text("BLOCKING")
+                                .font(.system(size: 8, weight: .bold))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.red.opacity(0.3))
+                                .foregroundColor(Color(red: 1.0, green: 0.65, blue: 0.65))
+                                .clipShape(RoundedRectangle(cornerRadius: 3))
+                        }
+                        Text("\(q.fromActorId) → @\(q.toActorId)")
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                            .foregroundColor(.cyan)
+                        Spacer()
+                        Text(q.status == "open" ? "未回答" : "回答済")
+                            .font(.system(size: 8.5))
+                            .foregroundColor(q.status == "open" ? .orange : .green)
+                    }
+                    Text(q.questionText)
+                        .font(.system(size: 9.5))
+                        .lineLimit(2)
+                    if q.status == "open" {
+                        HStack(spacing: 4) {
+                            TextField("回答を入力...", text: Binding(
+                                get: { viewModel.answerDrafts[q.questionId] ?? "" },
+                                set: { viewModel.answerDrafts[q.questionId] = $0 }
+                            ))
+                            .textFieldStyle(.plain)
+                            .font(.system(size: 9.5))
+                            .padding(4)
+                            .background(Color.black.opacity(0.25))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            Button("回答") {
+                                let txt = (viewModel.answerDrafts[q.questionId] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+                                guard !txt.isEmpty else { return }
+                                onAnswerQuestion?(q.questionId, txt, q.toActorId)
+                                viewModel.answerDrafts[q.questionId] = ""
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                        }
+                    }
+                }
+                .padding(5)
+                .background(Color.black.opacity(0.2))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+            HStack(spacing: 4) {
+                Picker("", selection: $viewModel.newQuestionTarget) {
+                    ForEach(["codex", "claude", "gemini", "grok"], id: \.self) { p in
+                        Text("@\(p)").tag(p)
+                    }
+                }
+                .labelsHidden()
+                .frame(width: 72)
+                .controlSize(.mini)
+                TextField("名指し質問を追加...", text: $viewModel.newQuestionText)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 9.5))
+                    .padding(4)
+                    .background(Color.black.opacity(0.25))
+                    .clipShape(RoundedRectangle(cornerRadius: 4))
+                Button("質問") {
+                    let qt = viewModel.newQuestionText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !qt.isEmpty else { return }
+                    onAskQuestion?(viewModel.newQuestionTarget, qt, viewModel.newQuestionBlocking)
+                    viewModel.newQuestionText = ""
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func ideasTabContent(_ detail: TopicDetailResponse) -> some View {
+        let ideas = detail.memory?.ideas ?? []
+        if ideas.isEmpty {
+            Text("抽出された改善アイデアはまだありません。")
+                .font(.system(size: 10))
+                .foregroundColor(.white.opacity(0.55))
+        } else {
+            ForEach(ideas.prefix(4)) { idea in
+                HStack(alignment: .top, spacing: 6) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 4) {
+                            Text("★\(idea.impactScore)")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .foregroundColor(.yellow)
+                            Text(idea.provider.isEmpty ? idea.actorId : idea.provider)
+                                .font(.system(size: 8.5))
+                                .foregroundColor(.white.opacity(0.55))
+                            Text(idea.title)
+                                .font(.system(size: 10, weight: .semibold))
+                                .lineLimit(1)
+                        }
+                        Text(idea.detail)
+                            .font(.system(size: 9.5))
+                            .foregroundColor(.white.opacity(0.75))
+                            .lineLimit(2)
+                    }
+                    Spacer(minLength: 4)
+                    if idea.status == "open" {
+                        Button("次議題へ昇格") {
+                            onPromoteIdea?(idea)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .tint(.purple)
+                        .controlSize(.mini)
+                        .fixedSize()
+                    } else {
+                        Text("昇格済")
+                            .font(.system(size: 8.5, weight: .bold))
+                            .foregroundColor(.purple.opacity(0.9))
+                            .fixedSize()
+                    }
+                }
+                .padding(5)
+                .background(Color.black.opacity(0.20))
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+            }
+        }
+    }
+
     private func deliveryGateCard(_ reason: String) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 5) {
@@ -689,27 +1008,6 @@ struct DeckRootView: View {
                 .font(.system(size: 10.5))
                 .foregroundColor(.white.opacity(0.9))
                 .fixedSize(horizontal: false, vertical: true)
-
-            Button {
-                viewModel.showDetailDrawer.toggle()
-                if viewModel.showDetailDrawer, let slug = state.activeSession?.slug {
-                    onLoadTopicDetail?(slug)
-                }
-            } label: {
-                HStack(spacing: 3) {
-                    Image(systemName: viewModel.showDetailDrawer ? "sidebar.right" : "doc.text")
-                        .font(.system(size: 9.5))
-                    Text("詳細")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                .foregroundColor(viewModel.showDetailDrawer ? .white : .white.opacity(0.84))
-                .padding(.horizontal, 7)
-                .padding(.vertical, 4)
-                .background(viewModel.showDetailDrawer ? Color.blue.opacity(0.32) : Color.white.opacity(0.08))
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-            .help("採用 Spec・worktree 受渡・学習カード棚を開閉")
 
             Button {
                 onCollectResponses?()
@@ -885,6 +1183,16 @@ struct DeckRootView: View {
                         .foregroundColor(thread.provider.accentColor)
                         .clipShape(RoundedRectangle(cornerRadius: 4))
 
+                    if let badge = viewModel.topicDetail?.aiProfiles?.first(where: { $0.provider == thread.provider.rawValue })?.shortBadge {
+                        Text(badge)
+                            .font(.system(size: 8.5, weight: .medium))
+                            .padding(.horizontal, 4.5)
+                            .padding(.vertical, 1.5)
+                            .background(Color.white.opacity(0.06))
+                            .foregroundColor(.white.opacity(0.70))
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                    }
+
                     if let ref = thread.threadRef, !ref.isEmpty {
                         HStack(spacing: 2.5) {
                             Image(systemName: "link")
@@ -1009,6 +1317,7 @@ struct DeckRootView: View {
                         .clipShape(Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(viewModel.isDispatching)
                 .help("準備のみ（安全）⇄ 実送信（Tier 1 送信後自動で準備のみへ戻る）")
 
                 Spacer()

@@ -66,6 +66,68 @@ struct BridgeCollectPayload: Codable, Sendable {
     let topicSlug: String
 }
 
+struct BridgeConsensusEvaluatePayload: Codable, Sendable {
+    let topicSlug: String
+    var allowAutoAdopt: Bool = false
+    var openConflict: Bool = false
+    var conflictKind: String? = nil
+}
+
+struct BridgeConsensusEvaluateResponse: Codable, Sendable {
+    let ok: Bool
+    let consensus: ConsensusSummaryItem
+}
+
+struct BridgeConflictOpenPayload: Codable, Sendable {
+    let topicSlug: String
+    let title: String
+    let conflictKind: String
+}
+
+struct BridgeConflictPrototypePayload: Codable, Sendable {
+    let conflictId: String
+    let protoId: String
+    let label: String
+    let owner: String
+    let passed: Bool
+    let score: Double
+    var latencyMs: Double? = nil
+    var notes: String = ""
+}
+
+struct BridgeConflictResolvePayload: Codable, Sendable {
+    let conflictId: String
+    let strategy: String
+    let winnerId: String
+    let rationale: String
+    let decidedByType: String
+    let decidedById: String
+}
+
+struct BridgeAskQuestionPayload: Codable, Sendable {
+    let topicSlug: String
+    let fromActorType: String
+    let fromActorId: String
+    let toActorId: String
+    let questionText: String
+    let blocking: Bool
+}
+
+struct BridgeAnswerQuestionPayload: Codable, Sendable {
+    let questionId: String
+    let answerText: String
+    let answeredByType: String
+    let answeredById: String
+}
+
+struct BridgePromoteIdeaPayload: Codable, Sendable {
+    let ideaId: String
+    let newTopicSlug: String
+    let newTopicTitle: String
+}
+
+struct BridgeEmptyPayload: Codable, Sendable {}
+
 struct BridgeDiscoverResponse: Codable, Sendable {
     let ok: Bool
     let sessions: [DiscoveredSession]
@@ -218,6 +280,61 @@ final class BridgeClient: Sendable {
             return decoded.ok
         } catch {
             return false
+        }
+    }
+
+    func searchMemory(query: String, topicSlug: String? = nil, actorType: String? = nil) async -> MemorySearchResponse? {
+        var comps = URLComponents(url: baseURL.appendingPathComponent("api/memory/search"), resolvingAgainstBaseURL: false)
+        var items = [URLQueryItem(name: "q", value: query)]
+        if let slug = topicSlug, !slug.isEmpty {
+            items.append(URLQueryItem(name: "topic", value: slug))
+        }
+        if let at = actorType, !at.isEmpty, at != "all" {
+            items.append(URLQueryItem(name: "actor_type", value: at))
+        }
+        comps?.queryItems = items
+        guard let url = comps?.url else { return nil }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 3.0
+        applyHeaders(&req)
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return nil }
+            return try JSONDecoder().decode(MemorySearchResponse.self, from: data)
+        } catch {
+            return nil
+        }
+    }
+
+    func evaluateConsensus(_ payload: BridgeConsensusEvaluatePayload) async -> ConsensusSummaryItem? {
+        let url = baseURL.appendingPathComponent("api/consensus/evaluate")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
+        do {
+            req.httpBody = try JSONEncoder().encode(payload)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            return try JSONDecoder().decode(BridgeConsensusEvaluateResponse.self, from: data).consensus
+        } catch {
+            return nil
+        }
+    }
+
+    func postJSON(path: String, object: [String: Any]) async -> [String: Any]? {
+        let url = baseURL.appendingPathComponent(path)
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 4.0
+        applyHeaders(&req, isJSONPost: true)
+        do {
+            req.httpBody = try JSONSerialization.data(withJSONObject: object)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else { return nil }
+            return try JSONSerialization.jsonObject(with: data) as? [String: Any]
+        } catch {
+            return nil
         }
     }
 }

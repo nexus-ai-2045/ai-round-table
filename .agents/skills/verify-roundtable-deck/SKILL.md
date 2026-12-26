@@ -24,8 +24,8 @@ description: "Roundtable Deck（macOS SwiftUI パネル＋Python 常駐ブリッ
 
 ## 操作（Drive）
 - 一括ヘッドレス E2E: `./scripts/run_headless_e2e.sh`
-- 形式検証（8 不変条件）: `python3 scripts/formal_verify_roundtable.py`
-- 画面スナップショット 6 状態: `./scripts/capture_deck_snapshots.sh "$EVIDENCE_DIR/snapshots"`
+- 形式検証（12 不変条件）: `python3 scripts/formal_verify_roundtable.py`
+- 画面スナップショット 6 状態（`default` / `delivery_gate` / `drawer_memory` / `drawer_conflicts` / `drawer_ideas` / `compact`）: `./scripts/capture_deck_snapshots.sh "$EVIDENCE_DIR/snapshots"`
 - 機能別の手順と合格条件は [features/README.md](features/README.md) を参照。
 
 ## 証拠（Evidence）
