@@ -228,6 +228,30 @@ def test_error_or_unfinished_text_is_not_an_answer(tmp_path, record):
     assert len(_collect(root, tmp_path)["collected"]) == 1
 
 
+def test_answer_written_before_its_completion_record_is_collected(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+
+    def part(api_id, stop, text):
+        chat.add({"type": "assistant", "message": {"id": api_id, "stop_reason": stop, "content": text}})
+        return [c["rawExcerpt"] for c in _collect(root, tmp_path)["collected"]]
+
+    assert part("m1", None, "書きかけの") == []
+    assert part("m2", "end_turn", "") == []  # 別の発言の完了では確定しない
+    assert part("m3", None, "依頼への回答です") == []
+    assert part("m3", "end_turn", "") == ["依頼への回答です"]
+
+
+def test_error_after_the_answer_keeps_the_answer(tmp_path):
+    root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
+    _send(root, adapter)
+    chat.add(_peer(adapter.sent[0][1]))
+    chat.say("assistant", "依頼への回答です")
+    chat.add({"type": "assistant", "isApiErrorMessage": True, "message": {"stop_reason": "stop_sequence", "content": "API Error: 500"}})
+    assert _collect(root, tmp_path)["collected"][0]["rawExcerpt"] == "依頼への回答です"
+
+
 def test_answer_rejected_by_a_stop_hook_is_not_collected(tmp_path):
     root, adapter, chat = _topic(tmp_path, "claude"), _Adapter("claude"), _Chat(tmp_path, "claude")
     _send(root, adapter)
