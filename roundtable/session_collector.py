@@ -82,10 +82,16 @@ class _AnswerFinder:
             self.text = text
 
 
+# 送信元の印なしで、発言の形で差し込まれる物
+_CLAUDE_NOTICE_PREFIXES = ("<ci-monitor-event>", "<local-command-")
+
+
 def _is_claude_turn(kind: Any, text: str, *, meta: bool) -> bool:
     """人か別セッションからの発言か。通知や子エージェントの報告は、今の依頼の続きとして扱う。"""
     if kind == "peer":
         return "<cross-session-message" in text
+    if kind is None and text.lstrip().startswith(_CLAUDE_NOTICE_PREFIXES):
+        return False
     return kind in (None, "human") and not meta
 
 
@@ -260,7 +266,9 @@ def _parse_claude_jsonl(path: Path, marker: str | None = None) -> dict[str, Any]
         elif msg_type == "assistant":
             answer.assistant(
                 _extract_text_from_content(message.get("content")),
-                working=message.get("stop_reason") == "tool_use",
+                # 値が null の物は書きかけ。API のエラー文も回答ではない
+                working=message.get("stop_reason", "end_turn") in (None, "tool_use")
+                or obj.get("isApiErrorMessage") is True,
             )
 
     last_assistant = answer.text

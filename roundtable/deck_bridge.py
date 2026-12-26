@@ -656,7 +656,8 @@ def _parse_dispatch(payload: dict[str, Any]) -> dict[str, Any]:
     if not prompt:
         return {"ok": False, "message": "prompt が空です"}
     try:
-        f"{prompt}{mode}{providers}".encode("utf-8")
+        names = providers if isinstance(providers, list) else []
+        "".join(map(str, [prompt, mode, payload.get("idempotencyKey"), *names])).encode("utf-8")
     except UnicodeEncodeError:
         return {"ok": False, "status_code": 400, "message": "送れない文字が含まれています"}
     if not isinstance(providers, list) or not providers:
