@@ -55,6 +55,7 @@ class _AnswerFinder:
     def __init__(self, marker: str | None) -> None:
         self.state = self._WAITING
         self.text = ""
+        self.draft: tuple[Any, str] | None = None
         # 引用と区別するため、依頼の末尾に単独の行である時だけ認める (後ろは送信時の包みの閉じタグまで)
         self.request = marker and re.compile(
             rf"^{re.escape(marker)}\s*(?:</cross-session-message>|\Z)", re.MULTILINE
@@ -71,15 +72,31 @@ class _AnswerFinder:
     def rejected(self) -> None:
         """直前の回答が差し戻された。直した回答を待つ。"""
         if self.state == self._ACTIVE:
-            self.text = ""
+            self.text, self.draft = "", None
 
     def assistant(self, text: str, *, working: bool = False) -> None:
         if self.request is not None and self.state != self._ACTIVE:
             return
+        self.draft = None
         if self.request is not None and working:
             self.text = ""
         elif text.strip():
             self.text = text
+
+    def claude(self, message: dict[str, Any], *, error: bool) -> None:
+        """Claude の発言。本文が書きかけ (null) で残り、完了だけが同じ id で後から届くことがある。"""
+        text = _extract_text_from_content(message.get("content"))
+        if self.request is None:
+            self.assistant(text)
+            return
+        if error:
+            return
+        stop, api_id = message.get("stop_reason", "end_turn"), message.get("id")
+        if stop not in (None, "tool_use") and not text.strip() and self.draft and self.draft[0] == api_id:
+            text = self.draft[1]
+        self.assistant(text, working=stop in (None, "tool_use"))
+        if stop is None and api_id and text.strip():
+            self.draft = (api_id, text)
 
 
 # 送信元の印なしで、発言の形で差し込まれる物
@@ -264,12 +281,7 @@ def _parse_claude_jsonl(path: Path, marker: str | None = None) -> dict[str, Any]
             if queued.get("type") == "queued_command" and _is_claude_turn(origin.get("kind"), txt, meta=False):
                 answer.user(txt)
         elif msg_type == "assistant":
-            answer.assistant(
-                _extract_text_from_content(message.get("content")),
-                # 値が null の物は書きかけ。API のエラー文も回答ではない
-                working=message.get("stop_reason", "end_turn") in (None, "tool_use")
-                or obj.get("isApiErrorMessage") is True,
-            )
+            answer.claude(message, error=obj.get("isApiErrorMessage") is True)
 
     last_assistant = answer.text
     repo_name = Path(cwd).name if cwd else ""
