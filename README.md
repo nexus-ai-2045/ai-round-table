@@ -91,6 +91,9 @@ pytest -q
 # 形式検証（有界 BFS 1〜8 + 実コード差分検証 1〜12 / 12 不変条件）
 python3 scripts/formal_verify_roundtable.py
 
+# 設計の約束（送信の安全と、部品どうしの禁止した依存。正本は .ael/、AEL 0.3.0 で確認）
+AEL_NO_DAEMON=1 ael check --strict
+
 # Swift ↔ Python ヘッドレス E2E 検証（認証・台帳整合・二重送信防止・収集・詳細API）
 ./scripts/run_headless_e2e.sh
 
