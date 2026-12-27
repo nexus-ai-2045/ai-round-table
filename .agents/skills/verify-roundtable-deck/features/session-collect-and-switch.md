@@ -3,7 +3,7 @@
 ## Sub-features
 - `GET /api/discover-sessions` による Claude / Codex / Antigravity JSONL 自動発見
 - `POST /api/bind-seat` による `seats.json` 紐付けと `window_hint` 投影
-- `POST /api/collect` による回答要点・差分収集
+- `POST /api/collect` による回答要点・差分収集（送った依頼がある席は依頼 ID の後の回答だけ。まだ無い席は `pending`）
 - `GET /api/topic-detail` による Spec vN 本文・worktree 受渡（`stale` 検知）・学習棚表示
 
 ## How to get to it (user POV)

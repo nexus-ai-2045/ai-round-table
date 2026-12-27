@@ -185,6 +185,7 @@ def test_work_tree_root_normalizes_git_output(iso_path, monkeypatch):
         return real_git(cwd, *args)
 
     monkeypatch.setattr(ledger, "_git", fake_git)
+    monkeypatch.setattr(ledger, "_plain_root", lambda _path: None)
     assert ledger.work_tree_root(root) == root.resolve()
 
 

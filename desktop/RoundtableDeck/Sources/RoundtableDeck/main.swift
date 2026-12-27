@@ -139,6 +139,32 @@ func executeSelfTests() -> Int32 {
     return 0
 }
 
+func liveDispatchReviewText(_ shown: BridgeDispatchPreview) -> String {
+    shown.recipients.map { r in
+        "宛先: \(r.provider) / \(r.threadRef ?? "会話が未紐付け（手貼りの待機になります）")\n\n\(r.instruction)"
+    }.joined(separator: "\n\n――――――――――\n\n")
+}
+
+@MainActor
+func confirmLiveDispatch(_ shown: BridgeDispatchPreview, topicSlug: String) -> Bool {
+    let textView = NSTextView(frame: NSRect(x: 0, y: 0, width: 520, height: 300))
+    textView.isEditable = false
+    textView.font = .systemFont(ofSize: 12)
+    textView.string = liveDispatchReviewText(shown)
+    let scroll = NSScrollView(frame: textView.frame)
+    scroll.hasVerticalScroller = true
+    scroll.documentView = textView
+
+    let alert = NSAlert()
+    alert.messageText = "話題「\(topicSlug)」の\(shown.recipients.count)席へ実送信しますか？"
+    alert.informativeText = "この宛先と本文で送ります。表示の後に変わっていれば、送らずに止まります。"
+    alert.accessoryView = scroll
+    // 既定のボタンは取りやめる側にし、Enter の連打で送られないようにする
+    alert.addButton(withTitle: "送らない")
+    alert.addButton(withTitle: "この内容で送る").keyEquivalent = ""
+    return alert.runModal() == .alertSecondButtonReturn
+}
+
 func executeBridgeE2E(bridgeURL: String) -> Int32 {
     let client = BridgeClient(baseURLString: bridgeURL)
     let sem = DispatchSemaphore(value: 0)
@@ -157,6 +183,22 @@ func executeBridgeE2E(bridgeURL: String) -> Int32 {
             return
         }
         let slug = initial.sessions[0].slug
+        let prompt = "Swift↔Python 宛先と本文の確認"
+        guard let shown = await client.previewDispatch(
+            BridgeDispatchPayload(topicSlug: slug, mode: "設計", prompt: prompt, providers: ["claude"])
+        ), !shown.reviewedDigest.isEmpty, liveDispatchReviewText(shown).contains(prompt) else {
+            fputs("BRIDGE_E2E_FAIL: dispatch-preview failed\n", stderr)
+            sem.signal()
+            return
+        }
+        let unreviewed = await client.dispatch(
+            BridgeDispatchPayload(topicSlug: slug, mode: "設計", prompt: prompt, providers: ["claude"], dryRun: false)
+        )
+        guard !unreviewed.ok else {
+            fputs("BRIDGE_E2E_FAIL: unreviewed live dispatch was accepted\n", stderr)
+            sem.signal()
+            return
+        }
         let res = await client.dispatch(
             BridgeDispatchPayload(
                 topicSlug: slug,
@@ -406,16 +448,28 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 let slug = viewModel.state.activeSession?.slug ?? ""
                 let idemKey = "ui-\(UUID().uuidString.prefix(12))"
                 Task { @MainActor in
-                    let res = await self.bridge.dispatch(
-                        BridgeDispatchPayload(
-                            topicSlug: slug,
-                            mode: mode.rawValue,
-                            prompt: prompt,
-                            providers: targets,
-                            dryRun: dryRun,
-                            idempotencyKey: idemKey
-                        )
+                    var payload = BridgeDispatchPayload(
+                        topicSlug: slug,
+                        mode: mode.rawValue,
+                        prompt: prompt,
+                        providers: targets,
+                        dryRun: dryRun,
+                        idempotencyKey: idemKey
                     )
+                    if !dryRun {
+                        guard let shown = await self.bridge.previewDispatch(payload) else {
+                            viewModel.state.magnetStatusText = "送信内容を確認できないため送信しませんでした"
+                            completion(false)
+                            return
+                        }
+                        guard confirmLiveDispatch(shown, topicSlug: slug) else {
+                            viewModel.state.magnetStatusText = "実送信を取りやめました"
+                            completion(false)
+                            return
+                        }
+                        payload.reviewedDigest = shown.reviewedDigest
+                    }
+                    let res = await self.bridge.dispatch(payload)
                     if res.ok, let live = await self.bridge.fetchState(activeSlug: slug), !live.sessions.isEmpty {
                         self.applyLiveState(live, to: viewModel, preferredSlug: slug)
                     }

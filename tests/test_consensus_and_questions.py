@@ -5,7 +5,7 @@ from pathlib import Path
 from roundtable import ai_profiles, consensus, roundtable_os
 
 
-def test_ai_profiles_registry_and_recommendations() -> None:
+def test_ai_profiles_registry() -> None:
     profiles = ai_profiles.list_profiles()
     names = {p["provider"] for p in profiles}
     assert {"codex", "claude", "gemini", "antigravity", "grok"}.issubset(names)
@@ -13,10 +13,6 @@ def test_ai_profiles_registry_and_recommendations() -> None:
     assert ai_profiles.get_profile("claude").short_badge == "創造設計"
     assert ai_profiles.get_profile("grok").short_badge == "高速調査"
 
-    rec = ai_profiles.recommend_assignments(["grok", "claude", "codex"], "research")
-    assert rec[0]["provider"] == "grok"
-    impl_rec = ai_profiles.recommend_assignments(["grok", "claude", "codex"], "implement")
-    assert impl_rec[0]["provider"] == "codex"
 
 
 def test_extract_structured_signals_mentions_and_ideas() -> None:

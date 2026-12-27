@@ -57,51 +57,6 @@ def _new_action_id(prefix: str) -> str:
     return f"{prefix}-{uuid.uuid4().hex[:10]}"
 
 
-def validate_opinion_v2(payload: dict[str, Any]) -> list[str]:
-    """意見 JSON v2 のバリデーション。既存必須項目＋オプショナル v2 項目を検査する。"""
-    errors: list[str] = []
-    if not isinstance(payload, dict):
-        return ["payload must be a JSON object"]
-
-    for req in ("invocation_id", "participant", "opinion"):
-        if not isinstance(payload.get(req), str) or not str(payload.get(req)).strip():
-            errors.append(f"missing or empty required field: {req}")
-
-    claims = payload.get("claims")
-    if not isinstance(claims, list) or len(claims) == 0:
-        errors.append("claims must be a non-empty list")
-
-    ai_eval = payload.get("ai_eval")
-    if ai_eval is not None:
-        if not isinstance(ai_eval, dict):
-            errors.append("ai_eval must be an object")
-        else:
-            if not isinstance(ai_eval.get("strengths", []), list):
-                errors.append("ai_eval.strengths must be a list")
-            if not isinstance(ai_eval.get("risks", []), list):
-                errors.append("ai_eval.risks must be a list")
-            score = ai_eval.get("score_hint")
-            if score is not None:
-                if not isinstance(score, (int, float)) or isinstance(score, bool) or not (1.0 <= float(score) <= 5.0):
-                    errors.append("ai_eval.score_hint must be within 1.0..5.0")
-
-    cards = payload.get("learning_cards")
-    if cards is not None:
-        if not isinstance(cards, list):
-            errors.append("learning_cards must be a list")
-        else:
-            for idx, card in enumerate(cards):
-                if not isinstance(card, dict):
-                    errors.append(f"learning_cards[{idx}] must be an object")
-                    continue
-                for field_name in ("title", "why_it_matters", "explanation"):
-                    val = card.get(field_name)
-                    if not isinstance(val, str) or not val.strip():
-                        errors.append(f"learning_cards[{idx}].{field_name} must be a non-empty string")
-
-    return errors
-
-
 def _topic_lock_path(root: Path, slug: str, name: str) -> Path:
     """既存 TopicPaths.lock と同一の <root>/.locks/<slug>/<name>.lock を返す。"""
     clean = validate_slug(slug)
@@ -219,36 +174,6 @@ def adopt_spec(
         return record, [spec_path]
 
     return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: adopt spec ({slug})")
-
-
-def record_evaluation(
-    root: Path,
-    slug: str,
-    *,
-    target_ref: str,
-    verdict: str,
-    satisfaction: int,
-    rationale: str,
-) -> dict[str, Any]:
-    if verdict not in ("adopt", "adopt_with_notes", "revise", "reject"):
-        raise ValueError(f"invalid verdict: {verdict}")
-    if not (1 <= int(satisfaction) <= 5):
-        raise ValueError("satisfaction must be 1..5")
-
-    def _mutate(_tdir: Path, journal: dict[str, Any]) -> dict[str, Any]:
-        record = {
-            "id": _new_action_id("eval"),
-            "action": "workspace.evaluate",
-            "target_ref": target_ref,
-            "verdict": verdict,
-            "satisfaction": int(satisfaction),
-            "rationale": rationale.strip(),
-            "at": _now_iso(),
-        }
-        journal["human_actions"].append(record)
-        return record
-
-    return _update_journal(root, slug, _mutate, commit_message=f"roundtable-os: evaluate ({slug})")
 
 
 def record_learning(

@@ -20,6 +20,102 @@ _UUID_RE = re.compile(r"([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 _MAX_SCAN_BYTES = 2 * 1024 * 1024
 
 
+def request_line(invocation_id: str) -> str:
+    """実送信の本文の末尾に付け、会話記録の中で依頼を見つけるための行。"""
+    return f"[依頼ID: {invocation_id}]"
+
+
+def latest_request(invocations: Any, participant: str) -> tuple[str, bool] | None:
+    """席への最新の依頼 (ID, 送ったか)。送達不明も、届いた恐れがあるので送った側に数える。
+
+    台帳は作った順に並ぶ。最新の依頼が本文に ID の行を持たない物 (コマンドからの依頼など) なら、
+    それより前の依頼への回答を今の回答と言えないので None を返す。
+    """
+    found = [
+        (inv_id, rec)
+        for inv_id, rec in (invocations.items() if isinstance(invocations, dict) else ())
+        if isinstance(rec, dict) and rec.get("participant") == participant
+    ]
+    if not found or not found[-1][1].get("requested_at"):
+        return None
+    inv_id, rec = found[-1]
+    claimed = any(key.endswith("_send_claim") for key in rec)
+    return inv_id, claimed or rec.get("state") not in ("prepared", "failed")
+
+
+class _AnswerFinder:
+    """会話から最後の回答を拾う。
+
+    marker があれば、それを末尾の行に持つ最初の発言から、次の発言までの、作業を終えた回答に限る。
+    作業途中の発言は、前の作業の続きのこともあるので回答に数えない。
+    """
+
+    _WAITING, _ACTIVE, _CLOSED = range(3)
+
+    def __init__(self, marker: str | None) -> None:
+        self.state = self._WAITING
+        self.text = ""
+        self.draft: tuple[Any, str] | None = None
+        # 引用と区別するため、依頼の末尾に単独の行である時だけ認める (後ろは送信時の包みの閉じタグまで)
+        self.request = marker and re.compile(
+            rf"^{re.escape(marker)}\s*(?:</cross-session-message>|\Z)", re.MULTILINE
+        )
+
+    def user(self, text: str) -> None:
+        if self.request is None or not text.strip():
+            return
+        if self.state == self._ACTIVE:
+            self.state = self._CLOSED
+        elif self.state == self._WAITING and self.request.search(text):
+            self.state = self._ACTIVE
+
+    def rejected(self) -> None:
+        """直前の回答が差し戻された。直した回答を待つ。"""
+        if self.state == self._ACTIVE:
+            self.text, self.draft = "", None
+
+    def assistant(self, text: str, *, working: bool = False) -> None:
+        if self.request is not None and self.state != self._ACTIVE:
+            return
+        self.draft = None
+        if self.request is not None and working:
+            self.text = ""
+        elif text.strip():
+            self.text = text
+
+    def claude(self, message: dict[str, Any], *, error: bool) -> None:
+        """Claude の発言。本文が書きかけ (null) で残り、完了だけが同じ id で後から届くことがある。"""
+        text = _extract_text_from_content(message.get("content"))
+        if self.request is None:
+            self.assistant(text)
+            return
+        if error:
+            return
+        stop, api_id = message.get("stop_reason", "end_turn"), message.get("id")
+        if stop not in (None, "tool_use") and not text.strip() and self.draft and self.draft[0] == api_id:
+            text = self.draft[1]
+        self.assistant(text, working=stop in (None, "tool_use"))
+        if stop is None and api_id and text.strip():
+            self.draft = (api_id, text)
+
+
+# 送信元の印なしで、発言の形で差し込まれる物
+_CLAUDE_NOTICE_PREFIXES = ("<ci-monitor-event>", "<local-command-")
+
+
+def _is_claude_turn(kind: Any, text: str, *, meta: bool) -> bool:
+    """人か別セッションからの発言か。通知や子エージェントの報告は、今の依頼の続きとして扱う。"""
+    if kind == "peer":
+        return "<cross-session-message" in text
+    if kind is None and text.lstrip().startswith(_CLAUDE_NOTICE_PREFIXES):
+        return False
+    return kind in (None, "human") and not meta
+
+
+# Codex が発言の形で差し込む物。依頼の区切りにしない
+_CODEX_NOTICE_PREFIXES = ("<subagent_notification", "<send_user_message_question_reply", "<skill", "<external_")
+
+
 def _strip_markdown_links(text: str) -> str:
     return re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", text)
 
@@ -143,14 +239,14 @@ def _extract_text_from_content(content: Any) -> str:
     return ""
 
 
-def _parse_claude_jsonl(path: Path) -> dict[str, Any] | None:
+def _parse_claude_jsonl(path: Path, marker: str | None = None) -> dict[str, Any] | None:
     m = _UUID_RE.search(path.stem)
     if not m:
         return None
     session_id = m.group(1).lower()
     cwd = ""
     first_user = ""
-    last_assistant = ""
+    answer = _AnswerFinder(marker)
     last_ts = ""
 
     for line in _read_bounded_lines(path):
@@ -167,15 +263,27 @@ def _parse_claude_jsonl(path: Path) -> dict[str, Any] | None:
             last_ts = ts
         msg_type = obj.get("type")
         message = obj.get("message") if isinstance(obj.get("message"), dict) else {}
-        if msg_type == "user" and not first_user:
+        if msg_type == "user":
             txt = _extract_text_from_content(message.get("content"))
-            if txt.strip():
+            if txt.strip() and not first_user:
                 first_user = txt
+            origin = obj.get("origin") if isinstance(obj.get("origin"), dict) else {}
+            meta = obj.get("isMeta") is True
+            if meta and txt.startswith("Stop hook feedback:"):
+                answer.rejected()
+            elif obj.get("isCompactSummary") is not True and _is_claude_turn(origin.get("kind"), txt, meta=meta):
+                answer.user(txt)
+        elif msg_type == "attachment":
+            # 作業中の席に届いた依頼は、発言ではなく順番待ちとして残る
+            queued = obj.get("attachment") if isinstance(obj.get("attachment"), dict) else {}
+            origin = queued.get("origin") if isinstance(queued.get("origin"), dict) else {}
+            txt = _extract_text_from_content(queued.get("prompt"))
+            if queued.get("type") == "queued_command" and _is_claude_turn(origin.get("kind"), txt, meta=False):
+                answer.user(txt)
         elif msg_type == "assistant":
-            txt = _extract_text_from_content(message.get("content"))
-            if txt.strip():
-                last_assistant = txt
+            answer.claude(message, error=obj.get("isApiErrorMessage") is True)
 
+    last_assistant = answer.text
     repo_name = Path(cwd).name if cwd else ""
     return {
         "provider": "claude",
@@ -189,12 +297,12 @@ def _parse_claude_jsonl(path: Path) -> dict[str, Any] | None:
     }
 
 
-def _parse_codex_jsonl(path: Path) -> dict[str, Any] | None:
+def _parse_codex_jsonl(path: Path, marker: str | None = None) -> dict[str, Any] | None:
     m = _UUID_RE.search(path.stem)
     session_id = m.group(1).lower() if m else ""
     cwd = ""
     first_user = ""
-    last_assistant = ""
+    answer = _AnswerFinder(marker)
     last_ts = ""
 
     for line in _read_bounded_lines(path):
@@ -219,17 +327,20 @@ def _parse_codex_jsonl(path: Path) -> dict[str, Any] | None:
         elif ev_type == "response_item":
             role = payload.get("role")
             txt = _extract_text_from_content(payload.get("content"))
-            if role == "user" and not first_user and txt.strip() and not _is_codex_wrapper_text(txt):
-                first_user = txt
-            elif role == "assistant" and txt.strip():
-                last_assistant = txt
+            if role == "user" and not _is_codex_wrapper_text(txt):
+                first_user = first_user or txt
+                if not txt.lstrip().startswith(_CODEX_NOTICE_PREFIXES):
+                    answer.user(txt)
+            elif role == "assistant":
+                answer.assistant(txt, working=payload.get("phase") == "commentary")
         elif ev_type == "event_msg" and payload.get("type") == "agent_message":
             msg = payload.get("message")
-            if isinstance(msg, str) and msg.strip():
-                last_assistant = msg
+            if isinstance(msg, str):
+                answer.assistant(msg, working=payload.get("phase") == "commentary")
 
     if not session_id:
         return None
+    last_assistant = answer.text
     repo_name = Path(cwd).name if cwd else ""
     return {
         "provider": "codex",
@@ -243,7 +354,7 @@ def _parse_codex_jsonl(path: Path) -> dict[str, Any] | None:
     }
 
 
-def _parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
+def _parse_antigravity_jsonl(path: Path, marker: str | None = None) -> dict[str, Any] | None:
     # <brain>/<uuid>/.system_generated/logs/transcript.jsonl
     try:
         conv_dir = path.parents[2]
@@ -254,7 +365,7 @@ def _parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
         return None
     session_id = m.group(1).lower()
     first_user = ""
-    last_assistant = ""
+    answer = _AnswerFinder(marker)
     last_ts = ""
 
     for line in _read_bounded_lines(path):
@@ -274,13 +385,14 @@ def _parse_antigravity_jsonl(path: Path) -> dict[str, Any] | None:
         txt = _extract_text_from_content(raw_content)
         if not txt.strip():
             continue
-        if (source == "USER_EXPLICIT" or ev_type == "USER_INPUT" or role in ("user", "human")) and not first_user:
+        if source == "USER_EXPLICIT" or ev_type == "USER_INPUT" or role in ("user", "human"):
             cleaned_user = _clean_antigravity_user_text(txt)
-            if cleaned_user:
-                first_user = cleaned_user
+            first_user = first_user or cleaned_user
+            answer.user(cleaned_user)
         elif (source == "MODEL" and ev_type == "PLANNER_RESPONSE") or role in ("assistant", "model", "ai", "response"):
-            last_assistant = txt
+            answer.assistant(txt)
 
+    last_assistant = answer.text
     return {
         "provider": "antigravity",
         "threadRef": session_id,
@@ -356,6 +468,7 @@ def extract_latest_assistant_response(
     provider: str,
     thread_ref: str,
     *,
+    marker: str | None = None,
     claude_projects_dir: Path | None = None,
     codex_sessions_dir: Path | None = None,
     antigravity_brain_dir: Path | None = None,
@@ -374,18 +487,18 @@ def extract_latest_assistant_response(
         if c_dir.is_dir():
             matches = list(c_dir.glob(f"*/{target_id}.jsonl"))
             if matches:
-                parsed = _parse_claude_jsonl(matches[0])
+                parsed = _parse_claude_jsonl(matches[0], marker)
     elif prov == "codex":
         x_dir = codex_sessions_dir or (home / ".codex" / "sessions")
         if x_dir.is_dir():
             matches = list(x_dir.glob(f"*/*/*/rollout-*{target_id}*.jsonl"))
             if matches:
-                parsed = _parse_codex_jsonl(matches[0])
+                parsed = _parse_codex_jsonl(matches[0], marker)
     elif prov == "antigravity":
         a_dir = antigravity_brain_dir or (home / ".gemini" / "antigravity" / "brain")
         candidate = a_dir / target_id / ".system_generated" / "logs" / "transcript.jsonl"
         if candidate.is_file():
-            parsed = _parse_antigravity_jsonl(candidate)
+            parsed = _parse_antigravity_jsonl(candidate, marker)
 
     if not parsed or not parsed.get("latestText"):
         return None
@@ -404,7 +517,7 @@ def extract_latest_assistant_response(
     }
 
 
-def _compute_comparison_notes(collected: list[dict[str, Any]]) -> list[str]:
+def compute_comparison_notes(collected: list[dict[str, Any]]) -> list[str]:
     if len(collected) < 2:
         return []
     notes: list[str] = []
@@ -423,7 +536,11 @@ def collect_topic_responses(
     codex_sessions_dir: Path | None = None,
     antigravity_brain_dir: Path | None = None,
 ) -> dict[str, Any]:
-    """議題 seats.json に紐付いた各ローカルセッションの最新回答要点を収集・保存する。"""
+    """議題 seats.json に紐付いた各ローカルセッションの回答要点を収集・保存する。
+
+    送った依頼がある席は、その依頼 ID の後の回答だけを拾い、まだ無ければ pending に載せる。
+    手貼りの依頼は ID の行が省かれうるので、見つからなければ最新の回答を requestId なしで拾う。
+    """
     clean_slug = validate_slug(slug)
     tdir = topic_dir(root, clean_slug)
     seats_path = tdir / "seats.json"
@@ -434,7 +551,14 @@ def collect_topic_responses(
     if not isinstance(seats, dict):
         return {"topicSlug": clean_slug, "collected": [], "differences": [], "collectedAt": datetime.now(timezone.utc).isoformat()}
 
+    try:
+        journal = json.loads((tdir / "journal.json").read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        journal = {}
+    invocations = journal.get("invocations") if isinstance(journal, dict) else None
+
     collected: list[dict[str, Any]] = []
+    pending: list[dict[str, Any]] = []
     for seat_id, seat in sorted(seats.items()):
         if not isinstance(seat, dict):
             continue
@@ -442,21 +566,33 @@ def collect_topic_responses(
         if not isinstance(thread_ref, str) or not thread_ref.strip():
             continue
         provider = str(seat.get("participant") or seat.get("provider") or "").strip().lower()
-        res = extract_latest_assistant_response(
-            provider,
-            thread_ref,
-            claude_projects_dir=claude_projects_dir,
-            codex_sessions_dir=codex_sessions_dir,
-            antigravity_brain_dir=antigravity_brain_dir,
-        )
-        if res is not None:
-            collected.append({"seatId": seat_id, **res})
+        def extract(marker: str | None) -> dict[str, Any] | None:
+            return extract_latest_assistant_response(
+                provider,
+                thread_ref,
+                marker=marker,
+                claude_projects_dir=claude_projects_dir,
+                codex_sessions_dir=codex_sessions_dir,
+                antigravity_brain_dir=antigravity_brain_dir,
+            )
 
-    differences = _compute_comparison_notes(collected)
+        request = latest_request(invocations, provider)
+        request_id, sent = request or (None, False)
+        res = extract(request_line(request_id)) if request_id else None
+        if res is None and sent:
+            pending.append({"seatId": seat_id, "provider": provider, "requestId": request_id})
+            continue
+        if res is None:
+            res, request_id = extract(None), None
+        if res is not None:
+            collected.append({"seatId": seat_id, "requestId": request_id, **res})
+
+    differences = compute_comparison_notes(collected)
     payload = {
         "topicSlug": clean_slug,
         "collectedAt": datetime.now(timezone.utc).isoformat(),
         "collected": collected,
+        "pending": pending,
         "differences": differences,
     }
     out_path = tdir / "scratch" / "collected_opinions.json"
