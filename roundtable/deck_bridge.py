@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import hmac
 import json
 import math
@@ -65,7 +66,14 @@ from .roundtable_os import (
     summarize_topic_os_state,
 )
 from .seat_adapters import AdapterRegistry
-from .session_collector import collect_topic_responses, discover_local_sessions, make_tldr
+from .session_collector import (
+    collect_topic_responses,
+    compute_comparison_notes,
+    discover_local_sessions,
+    latest_request,
+    make_tldr,
+    request_line,
+)
 
 _PROVIDER_LABELS = {
     "antigravity": ("Antigravity", "司令塔・統合"),
@@ -271,7 +279,21 @@ def _read_collected_opinions(tdir: Path) -> tuple[dict[str, dict[str, Any]], lis
             if sid:
                 by_seat[sid] = item
     diffs = [str(d) for d in (data.get("differences") or []) if str(d).strip()]
-    return by_seat, diffs
+    # 回収した後に新しい依頼があれば、前の依頼への回答は今の回答に数えない
+    try:
+        invocations = json.loads((tdir / "journal.json").read_text(encoding="utf-8")).get("invocations")
+    except (OSError, ValueError, AttributeError):
+        invocations = None
+    current: dict[str, dict[str, Any]] = {}
+    for sid, item in by_seat.items():
+        request = latest_request(invocations, str(item.get("provider") or ""))
+        request_id, sent = request or (None, False)
+        linked = item.get("requestId")
+        if linked == request_id or (linked is None and not sent):
+            current[sid] = item
+    if len(current) != len(by_seat):
+        diffs = compute_comparison_notes(list(current.values()))
+    return current, diffs
 
 
 def _map_state(raw_state: str) -> str:
@@ -445,6 +467,7 @@ def build_deck_state(
             has_unknown = any(t["status"] == "waitingHuman" for t in threads)
             done_count = sum(1 for t in threads if t["status"] == "done")
             collected_count = sum(1 for t in threads if t["hasCollectedAnswer"])
+            unlinked_count = sum(1 for item in collected_by_seat.values() if not item.get("requestId"))
             ready_count = max(done_count, collected_count)
             running_count = sum(1 for t in threads if t["status"] == "running")
             stale_count = os_summary["stale_results_count"]
@@ -456,6 +479,7 @@ def build_deck_state(
             adopt_gate_ready = ready_count >= 1
             adopt_gate_summary = (
                 f"{collected_count}席の回答を回収済み。案を比較・採用して Spec を確定できます。"
+                + (f"（うち{unlinked_count}席は依頼との対応は未確認）" if unlinked_count else "")
                 if collected_count >= 1
                 else (
                     f"{done_count}席の回答が確定済みです。案を比較・採用して Spec を確定できます。"
@@ -604,6 +628,82 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
     }
 
 
+def _seat_thread_refs(root: Path, slug: str) -> dict[str, str]:
+    try:
+        seats = json.loads((topic_dir(root, slug) / "seats.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    refs: dict[str, str] = {}
+    for seat in seats.values() if isinstance(seats, dict) else ():
+        if not isinstance(seat, dict):
+            continue
+        part = str(seat.get("participant") or "").strip().lower()
+        ref = seat.get("thread_ref") or seat.get("conversation_id")
+        if part and isinstance(ref, str) and ref.strip():
+            refs[part] = ref.strip()
+    return refs
+
+
+def _dispatch_recipients(packets: list[dict[str, Any]], thread_refs: dict[str, str]) -> list[dict[str, Any]]:
+    """人に見せる宛先と本文。実送信との違いは、送信時に決まる依頼 ID だけ。"""
+    return [
+        {
+            "provider": pkt["provider"],
+            "threadRef": thread_refs.get(pkt["provider"]),
+            "instruction": f"{pkt['instruction']}\n\n{request_line('送信時に付番')}",
+        }
+        for pkt in packets
+    ]
+
+
+def _reviewed_digest(slug: str, recipients: list[dict[str, Any]]) -> str:
+    raw = json.dumps([slug, recipients], ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def preview_deck_dispatch(root: Path, payload: dict[str, Any]) -> dict[str, Any]:
+    """実送信の前に人が確かめる宛先と全文を、何も書かずに返す。"""
+    parsed = _parse_dispatch(payload)
+    if "ok" in parsed:
+        return parsed
+    slug = parsed["slug"]
+    plan = build_role_packets(
+        topic_slug=slug, prompt=parsed["prompt"], mode_name=parsed["mode"],
+        providers=parsed["providers"], repos=[root.name],
+    )
+    recipients = _dispatch_recipients(plan["packets"], _seat_thread_refs(root, slug))
+    return {"ok": True, "recipients": recipients, "reviewedDigest": _reviewed_digest(slug, recipients)}
+
+
+def _parse_dispatch(payload: dict[str, Any]) -> dict[str, Any]:
+    """依頼の入力を検査する。不正なら ok=False の応答をそのまま返す。"""
+    raw_slug = str(payload.get("topicSlug") or "").strip()
+    prompt = str(payload.get("prompt") or "").strip()
+    mode = str(payload.get("mode") or "設計").strip()
+    providers = payload.get("providers") or []
+    try:
+        slug = validate_slug(raw_slug)
+    except ValueError:
+        return {"ok": False, "message": "不正な topicSlug です"}
+    if not prompt:
+        return {"ok": False, "message": "prompt が空です"}
+    try:
+        names = providers if isinstance(providers, list) else []
+        "".join(map(str, [prompt, mode, payload.get("idempotencyKey"), *names])).encode("utf-8")
+    except UnicodeEncodeError:
+        return {"ok": False, "status_code": 400, "message": "送れない文字が含まれています"}
+    if not isinstance(providers, list) or not providers:
+        return {"ok": False, "status_code": 400, "message": "送信先プロバイダが未指定です"}
+    clean_providers = list(dict.fromkeys(
+        str(p).strip().lower()
+        for p in providers
+        if str(p).strip() and str(p).strip().lower() not in _EXCLUDED_DISPATCH_PROVIDERS
+    ))
+    if not clean_providers:
+        return {"ok": False, "status_code": 400, "message": "送信可能な AI 席が指定されていません（Chrome は除外）"}
+    return {"slug": slug, "prompt": prompt, "mode": mode, "providers": clean_providers}
+
+
 def enqueue_deck_dispatch(
     root: Path,
     payload: dict[str, Any],
@@ -612,47 +712,18 @@ def enqueue_deck_dispatch(
     nmg_bridge: NexusMemoryGraphBridge | None = None,
 ) -> dict[str, Any]:
     """左パネルからの1セッション入力を neku_mode 展開＋NMG Fail-Open＋Adapter安全縮退で記録・実送信する。"""
-    raw_slug = str(payload.get("topicSlug") or "").strip()
-    prompt = str(payload.get("prompt") or "").strip()
-    mode = str(payload.get("mode") or "設計").strip()
+    parsed = _parse_dispatch(payload)
+    if "ok" in parsed:
+        return parsed
+    slug, prompt, mode, clean_providers = (parsed[k] for k in ("slug", "prompt", "mode", "providers"))
     dry_run = bool(payload.get("dryRun", True))
-    providers = payload.get("providers") or []
-    try:
-        slug = validate_slug(raw_slug)
-    except ValueError:
-        return {"ok": False, "message": "不正な topicSlug です"}
-    if not prompt:
-        return {"ok": False, "message": "prompt が空です"}
-    if not isinstance(providers, list) or not providers:
-        return {"ok": False, "status_code": 400, "message": "送信先プロバイダが未指定です"}
-    clean_providers = [
-        str(p).strip().lower()
-        for p in providers
-        if str(p).strip() and str(p).strip().lower() not in _EXCLUDED_DISPATCH_PROVIDERS
-    ]
-    if not clean_providers:
-        return {"ok": False, "status_code": 400, "message": "送信可能な AI 席が指定されていません（Chrome は除外）"}
 
     reg = registry or AdapterRegistry()
     nmg = nmg_bridge or NexusMemoryGraphBridge(endpoint=None)
     knowledge = nmg.search_knowledge(prompt[:200])
 
     tdir = topic_dir(root, slug)
-    thread_refs: dict[str, str] = {}
-    seats_path = tdir / "seats.json"
-    if seats_path.exists():
-        try:
-            loaded_seats = json.loads(seats_path.read_text(encoding="utf-8"))
-            if isinstance(loaded_seats, dict):
-                for s in loaded_seats.values():
-                    if not isinstance(s, dict):
-                        continue
-                    part = str(s.get("participant") or "").strip().lower()
-                    ref = s.get("thread_ref") or s.get("conversation_id")
-                    if part and isinstance(ref, str) and ref.strip():
-                        thread_refs[part] = ref.strip()
-        except (OSError, ValueError):
-            thread_refs = {}
+    thread_refs = _seat_thread_refs(root, slug)
 
     raw_idemp = str(payload.get("idempotencyKey") or "").strip()
     idempotency_key = raw_idemp[:64] if raw_idemp else ""
@@ -687,6 +758,17 @@ def enqueue_deck_dispatch(
     # ClaimBeforeSend + AtMostOneSend: 実送信時は FileLock 下で重複検査と予約 claim 作成を原子的に行う
     inv_ids = [f"deck-{uuid.uuid4().hex[:8]}" for _ in plan["packets"]]
     if not dry_run:
+        digest = _reviewed_digest(slug, _dispatch_recipients(plan["packets"], thread_refs))
+        if not hmac.compare_digest(str(payload.get("reviewedDigest") or "").encode("utf-8", "replace"), digest.encode("utf-8")):
+            return {
+                "ok": False,
+                "status_code": 409,
+                "message": "確認した宛先・本文と送る内容が一致しないため送信しませんでした。もう一度確認してください",
+            }
+        requested_at = datetime.now(timezone.utc).isoformat(timespec="microseconds")
+        for pkt, inv_id in zip(plan["packets"], inv_ids):
+            pkt["instruction"] += f"\n\n{request_line(inv_id)}"
+
         def _reserve_claims(_tdir: Path, journal: dict[str, Any]) -> bool:
             invs = journal.setdefault("invocations", {})
             if idempotency_key and any(
@@ -706,6 +788,7 @@ def enqueue_deck_dispatch(
                     "participant": pkt["provider"],
                     "round": cur_round,
                     "state": "prepared",
+                    "requested_at": requested_at,
                     claim_field: True,
                 }
                 if idempotency_key:
@@ -1093,6 +1176,11 @@ def make_handler(
                 )
                 sync_topic_to_memory(root, slug)
                 self._send_json(200, {"ok": True, "relay": relayed})
+                return
+
+            if self.path == "/api/dispatch-preview":
+                shown = preview_deck_dispatch(root, payload)
+                self._send_json(200 if shown["ok"] else 400, shown)
                 return
 
             if self.path == "/api/dispatch":

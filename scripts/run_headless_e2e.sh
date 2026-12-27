@@ -120,17 +120,14 @@ detail = api_call("GET", "/api/topic-detail?slug=e2e-topic")
 assert detail["ok"] is True and detail["latestSpecVersion"] == "v1"
 
 # AtMostOneSend: 同一 idempotencyKey の二重送信は HTTP 409 で拒否されること
-first_disp = api_call("POST", "/api/dispatch", {
-    "topicSlug": "e2e-created-topic", "prompt": "dup test", "providers": ["claude"],
-    "dryRun": False, "idempotencyKey": "e2e-idem-1",
-})
+dup_body = {"topicSlug": "e2e-created-topic", "prompt": "dup test", "providers": ["claude"]}
+shown = api_call("POST", "/api/dispatch-preview", dup_body)
+dup_body |= {"dryRun": False, "idempotencyKey": "e2e-idem-1", "reviewedDigest": shown["reviewedDigest"]}
+first_disp = api_call("POST", "/api/dispatch", dup_body)
 assert first_disp["ok"] is True
 dup_req = urllib.request.Request(
     f"http://127.0.0.1:{port}/api/dispatch",
-    data=json.dumps({
-        "topicSlug": "e2e-created-topic", "prompt": "dup test", "providers": ["claude"],
-        "dryRun": False, "idempotencyKey": "e2e-idem-1",
-    }).encode("utf-8"),
+    data=json.dumps(dup_body).encode("utf-8"),
     headers={"X-Roundtable-Token": token, "Content-Type": "application/json"},
     method="POST",
 )

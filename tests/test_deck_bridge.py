@@ -308,9 +308,11 @@ def test_wave4_dispatch_delivery_unknown_topic_detail_and_whitespace_repos(tmp_p
 
     root = tmp_path / "wave4-root"
     create_topic_workspace(root, slug="w4-topic", title="Wave4検証", repos=["repo-a"], providers=["claude"])
+    live = {"topicSlug": "w4-topic", "prompt": "テスト実送信", "providers": ["claude"], "dryRun": False}
+    live["reviewedDigest"] = deck_bridge.preview_deck_dispatch(root, live)["reviewedDigest"]
     res = deck_bridge.enqueue_deck_dispatch(
         root,
-        {"topicSlug": "w4-topic", "prompt": "テスト実送信", "providers": ["claude"], "dryRun": False},
+        live,
         registry=AdapterRegistry(adapters={"claude": _UnknownLiveAdapter()}),
     )
     assert res["ok"] is True
