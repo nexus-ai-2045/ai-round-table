@@ -273,12 +273,6 @@ def _locked_db(root: Path) -> Iterator[sqlite3.Connection]:
             conn.close()
 
 
-def init_memory_db(root: Path) -> Path:
-    with _locked_db(root):
-        pass
-    return memory_db_path(root)
-
-
 def _add_edge_conn(
     conn: sqlite3.Connection,
     src_event_id: str,

@@ -13,6 +13,7 @@
 import json
 import uuid
 from collections import Counter
+from collections.abc import Callable
 from datetime import datetime, timezone
 
 from . import ledger
@@ -244,16 +245,18 @@ class Journal:
         # 遷移検証はディスクの最新状態に対して行う。古いスナップショットで検証すると
         # 「別プロセスが failed にした invocation を merged に進める」が通ってしまい、
         # 終端の不変条件がプロセス境界を越えた瞬間に消える。
-        self.refresh()
-        rec = self.data["invocations"][inv]
-        current = rec["state"]
-        if not self._transition_allowed(current, state):
-            raise ValueError(f"invalid transition: {current} -> {state}")
-        if current == "delivered" or state == "delivered":
-            rec["delivery_confirmed"] = True
-        rec["state"] = state
-        rec["detail"] = detail
-        self.save()
+        # 検証と保存は同じロック内で行う (間に別プロセスの遷移を挟ませない)。
+        def _advance() -> None:
+            rec = self.data["invocations"][inv]
+            current = rec["state"]
+            if not self._transition_allowed(current, state):
+                raise ValueError(f"invalid transition: {current} -> {state}")
+            if current == "delivered" or state == "delivered":
+                rec["delivery_confirmed"] = True
+            rec["state"] = state
+            rec["detail"] = detail
+
+        self._merge_and_write(_advance)
 
     def reopen_wait_failure(self, inv: str) -> bool:
         """明示 collect 専用。過去の待機失敗だけを ledger 経由で再開する。
@@ -374,6 +377,10 @@ class Journal:
         書込後の `ledger.write_state` が commit する。dispatcher 以外の書込は
         次操作で diff 付きの fail-closed になる。
         """
+        self._merge_and_write()
+
+    def _merge_and_write(self, mutate: Callable[[], None] | None = None) -> None:
+        """最新状態を重ね、必要なら `mutate` で変更し、1 回だけ書く。"""
         with FileLock(self.tp.lock(_JOURNAL_NAME)):
             raw = ledger.read_state(self.tp.journal)
             merged = (
@@ -381,6 +388,9 @@ class Journal:
                 if raw is None
                 else _merge_data(json.loads(raw.decode("utf-8")), self.data)
             )
+            if mutate is not None:
+                self.data = merged
+                mutate()
             ledger.write_state(
                 self.tp.journal,
                 json.dumps(merged, ensure_ascii=False, indent=1),
