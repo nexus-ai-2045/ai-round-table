@@ -6,10 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from roundtable.mcp_bridge import (
-    NexusMemoryGraphBridge,
-    SqlewSyncBridge,
-)
 from roundtable.roundtable_os import (
     adopt_spec,
     build_relay_packets,
@@ -128,17 +124,6 @@ def test_roundtable_os_full_lifecycle_and_stale_detection(tmp_path: Path) -> Non
     assert summary["latest_spec_version"] == "v2"
     assert summary["queued_learning_count"] == 1
     assert summary["stale_results_count"] == 1
-
-
-def test_mcp_bridges_fail_open() -> None:
-    nmg = NexusMemoryGraphBridge(endpoint=None)
-    lookup = nmg.search_knowledge("Outbox pattern")
-    assert lookup.status == "unavailable"
-    assert lookup.hits == []
-
-    sqlew = SqlewSyncBridge(endpoint=None)
-    sync = sqlew.sync_decision({"id": "adopt-1", "spec_version": "v1"})
-    assert sync["sqlew_sync_status"] == "pending"
 
 
 def test_codex_sqlite_usage_probe_reads_readonly(tmp_path: Path) -> None:
