@@ -1,0 +1,79 @@
+{
+  "entities": {
+    "invariant.never_write_other_repository": {
+      "verifier_symbols": {
+        "tests::test_ledger::test_rejects_enclosing_repo_without_touching_parent_history_or_index": {
+          "file": "tests/test_ledger.py",
+          "signature_hash": "4dec662acf1fe6906e4044eef9a6d2639033f5576c8f29e02042886a58289db3",
+          "body_hash": "610ba3cb6a3f90dc0c43d98cdf710efc2111a4e25c6ca423d3a12ea3224382c4"
+        }
+      }
+    },
+    "invariant.no_fallback_when_unknown": {
+      "verifier_symbols": {
+        "tests::test_roundtable_os_and_adapters::test_adapter_safe_fallback_and_no_retry_on_delivery_unknown": {
+          "file": "tests/test_roundtable_os_and_adapters.py",
+          "signature_hash": "aa049acf1f514824368d41a79ab293aa1e25d759426e9387b663a53a778d6c60",
+          "body_hash": "6aff6f5afbde05a514e35fe12aed77b35aaf14230c7d72132f117cf5e3eeb3eb"
+        },
+        "tests::test_v02_relay::test_delivery_unknown_never_falls_back_to_tier3": {
+          "file": "tests/test_v02_relay.py",
+          "signature_hash": "a1a70b169894161c551f0ebd9cb3b87d659e370ad6077b30fd8327a1fb43f1db",
+          "body_hash": "b21f3b2873cfd70bfd7250908b2be172373adfa75563fbffb8f34a39e4c46e7b"
+        }
+      }
+    },
+    "invariant.send_at_most_once": {
+      "verifier_symbols": {
+        "tests::test_codex_frozen_send::test_crash_after_claim_cannot_send_again": {
+          "file": "tests/test_codex_frozen_send.py",
+          "signature_hash": "0fb33952b435b742785b1711975921e0a80312db80ab0dccf5e447b3aaa9e660",
+          "body_hash": "8cd0a925e76c624cd986186e7593d1daeca307b7fae8e72e89c851c4fc7fa07d"
+        },
+        "tests::test_codex_frozen_send::test_unknown_delivery_remains_collectable_and_cannot_send_again": {
+          "file": "tests/test_codex_frozen_send.py",
+          "signature_hash": "af71b602db787bf67eb2eaf7615df156c77f4fc5e961c3b608f466f7e14eaa4a",
+          "body_hash": "25f8e007745a28b19875d524064caf6eabf7efabae72a95d22ac6d0e508c0e8c"
+        },
+        "tests::test_followup::test_claim_is_durable_and_never_repeats": {
+          "file": "tests/test_followup.py",
+          "signature_hash": "063676981dfefbb834c73c2a24a52b1b9a092f93244df6f6e8252831813e4159",
+          "body_hash": "fb17a5c598d7686f1df588c9c2793a9093873fb8c2c96066056b620db75d34b7"
+        },
+        "tests::test_socket_handoff::test_uncertain_send_can_collect_but_never_resend": {
+          "file": "tests/test_socket_handoff.py",
+          "signature_hash": "057849fb887046c9821b1bd629760dcf37c30cadf06d0f2c9cf8a39665578a7f",
+          "body_hash": "04e2e69c2421381cb67a956c5f618094d51687a5a4e9188f306dd8b969d445bc"
+        }
+      }
+    },
+    "invariant.speakers_stay_separate": {
+      "verifier_symbols": {
+        "tests::test_memory_db::test_human_ai_separation_and_source_uri_required": {
+          "file": "tests/test_memory_db.py",
+          "signature_hash": "f8f5ab6fa157e7e64c88a10f7a8d0bad3ac0777df51d222fbfa8736db3a10543",
+          "body_hash": "c55a7757423bbdf87204fd4506dc7ba61587532079899da5ed31fd4bec80a4b2"
+        }
+      }
+    },
+    "invariant.stop_on_outside_edit": {
+      "verifier_symbols": {
+        "tests::test_followup::test_tampered_message_blocks_claim": {
+          "file": "tests/test_followup.py",
+          "signature_hash": "b4a9ef436005b4803f8f1d013087723fceaa69036bc6cc6bd82d7c9352a51d74",
+          "body_hash": "5b9b733bf5a7ee3e67fecac4bff7b687419e8e7e97e03e661ab19a2a2a76032f"
+        },
+        "tests::test_handoff::test_dirty_or_committed_tamper_blocks_delivery": {
+          "file": "tests/test_handoff.py",
+          "signature_hash": "e183dc3c667c236f6c63feaaf906525ec4ed57427877b5e8ad2866b2bd63e4c0",
+          "body_hash": "c60cacd99be271235e2c7fb63ec5ee415586c8093af718ddcffd8f2ea0751dba"
+        },
+        "tests::test_minutes::test_merge_fail_closed_on_tamper": {
+          "file": "tests/test_minutes.py",
+          "signature_hash": "9af9b716beed35739f4aee82b42b7b43e15afb1a87ceee3d334b799ab9cc375d",
+          "body_hash": "f7598d5582e75b9df4c0f53691f445875020331b3aff8c94b27b834b2e5dbdc3"
+        }
+      }
+    }
+  }
+}
