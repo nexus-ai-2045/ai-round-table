@@ -861,3 +861,46 @@ def test_outside_tamper_on_seats_or_minutes_blocks_deck_dispatch(tmp_path: Path)
                 registry=reg,
             )
         assert sent_calls == []
+
+
+def test_topic_detail_and_state_cache_invalidate_on_memory_and_topic_mutations(tmp_path: Path) -> None:
+    from roundtable import deck_bridge, memory_db
+    from roundtable.roundtable_os import adopt_spec, create_topic_workspace
+    from roundtable.seat_adapters import AdapterRegistry
+
+    root = tmp_path.resolve() / "cache-inv-root"
+    create_topic_workspace(root, slug="c-topic", title="キャッシュ無効化", repos=["ai-round-table"], providers=["claude", "codex"])
+    reg = AdapterRegistry(adapters={})
+
+    st1 = deck_bridge.build_deck_state(root, active_slug="c-topic", registry=reg)
+    d1 = deck_bridge.build_topic_detail(root, "c-topic")
+    assert st1["sessions"][0]["latestSpecVersion"] is None
+    assert d1["latestSpecVersion"] is None
+    assert len(d1["memory"]["questions"]) == 0
+
+    # 返却辞書を呼び出し側が破壊してもキャッシュ内部が汚染されないこと
+    d1["handoffs"].append({"id": "mutated"})
+    d1_again = deck_bridge.build_topic_detail(root, "c-topic")
+    assert d1_again["handoffs"] == []
+
+    # journal.json を触らない memory.sqlite3 単独更新でも即座にキャッシュ無効化されること
+    memory_db.ask_targeted_question(
+        root,
+        topic_slug="c-topic",
+        from_actor_type="human",
+        from_actor_id="chair",
+        to_actor_id="codex",
+        question_text="キャッシュ更新が見えるか",
+        blocking=True,
+    )
+    d2 = deck_bridge.build_topic_detail(root, "c-topic")
+    assert len(d2["memory"]["questions"]) == 1
+    assert d2["consensus"]["stage"] == "awaiting_answers"
+
+    # Spec 採用後に build_deck_state と build_topic_detail の両方が v1 へ更新されること
+    adopt_spec(root, "c-topic", text="採用仕様 v1", reason="検証")
+    st3 = deck_bridge.build_deck_state(root, active_slug="c-topic", registry=reg)
+    d3 = deck_bridge.build_topic_detail(root, "c-topic")
+    assert st3["sessions"][0]["latestSpecVersion"] == "v1"
+    assert d3["latestSpecVersion"] == "v1"
+    assert "採用仕様 v1" in d3["latestSpecMarkdown"]

@@ -655,11 +655,7 @@ class AcpSeatAdapter(_BaseLocalAdapter):
         except DeliveryUnknownError:
             raise
         except RelayError as exc:
-            msg = str(exc)
-            lowered = msg.lower()
-            if any(tok in lowered for tok in ("timeout", "timed out", "eof", "closed", "broken pipe")):
-                raise DeliveryUnknownError(f"grok ACP 送信結果が不明: {msg}") from exc
-            raise PreflightUnavailableError(f"grok ACP 送信失敗: {msg}") from exc
+            raise PreflightUnavailableError(f"grok ACP 送信失敗: {exc}") from exc
         finally:
             relay.close()
         return DispatchReceipt(

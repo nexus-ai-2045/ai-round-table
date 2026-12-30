@@ -1,4 +1,5 @@
 import AppKit
+import CryptoKit
 import SwiftUI
 
 struct CLIConfig {
@@ -46,6 +47,25 @@ func normalizeTopicSlug(_ title: String) -> String {
     let collapsed = raw.replacingOccurrences(of: "-+", with: "-", options: .regularExpression)
         .trimmingCharacters(in: CharacterSet(charactersIn: "-"))
     return collapsed.isEmpty ? "topic-\(Int(Date().timeIntervalSince1970))" : collapsed
+}
+
+func deterministicDispatchKey(
+    slug: String,
+    roundTag: String,
+    mode: String,
+    targets: [String],
+    prompt: String
+) -> String {
+    let canonical = [
+        slug,
+        roundTag,
+        mode,
+        targets.sorted().joined(separator: ","),
+        prompt.trimmingCharacters(in: .whitespacesAndNewlines),
+    ].joined(separator: "\n")
+    let digest = SHA256.hash(data: Data(canonical.utf8))
+    let hex = digest.map { String(format: "%02x", $0) }.joined()
+    return "ui-\(hex.prefix(24))"
 }
 
 func executeSelfTests() -> Int32 {
@@ -132,6 +152,14 @@ func executeSelfTests() -> Int32 {
 
     guard normalizeTopicSlug("A & B__Test!") == "a-b-test" else {
         fputs("SELF_TEST_FAIL: slug normalization mismatch\n", stderr)
+        return 1
+    }
+
+    let k1 = deterministicDispatchKey(slug: "s1", roundTag: "R1", mode: "設計", targets: ["codex", "claude"], prompt: "hello")
+    let k2 = deterministicDispatchKey(slug: "s1", roundTag: "R1", mode: "設計", targets: ["claude", "codex"], prompt: "hello ")
+    let k3 = deterministicDispatchKey(slug: "s1", roundTag: "R2", mode: "設計", targets: ["claude", "codex"], prompt: "hello")
+    guard k1 == k2, k1 != k3 else {
+        fputs("SELF_TEST_FAIL: deterministicDispatchKey mismatch\n", stderr)
         return 1
     }
 
@@ -446,7 +474,14 @@ final class DeckAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                     return
                 }
                 let slug = viewModel.state.activeSession?.slug ?? ""
-                let idemKey = "ui-\(UUID().uuidString.prefix(12))"
+                let roundTag = viewModel.state.activeSession?.threads.first?.updatedAgo ?? "R1"
+                let idemKey = deterministicDispatchKey(
+                    slug: slug,
+                    roundTag: roundTag,
+                    mode: mode.rawValue,
+                    targets: targets,
+                    prompt: prompt
+                )
                 Task { @MainActor in
                     var payload = BridgeDispatchPayload(
                         topicSlug: slug,

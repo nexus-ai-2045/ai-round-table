@@ -39,7 +39,7 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .relay import RelayError
+from .relay import DeliveryUnknownError, RelayError
 from .relay_process import ProcessTree
 
 
@@ -300,18 +300,28 @@ class GrokAcpRelay:
         except (OSError, ValueError):
             pass
 
-    def _send_raw(self, obj: dict) -> None:
+    def _send_raw(self, obj: dict, *, uncertain_on_write_error: bool = False) -> None:
         """1 行送る。席が既に落ちていれば RelayError (黙って捨てない)。"""
         with self._wlock:
             proc = self._proc
             if proc is None or proc.stdin is None or proc.poll() is not None:
                 raise RelayError("grok agent の stdin が閉じている (送信できない)")
-            proc.stdin.write(json.dumps(obj, ensure_ascii=False) + "\n")
-            proc.stdin.flush()
+            line = json.dumps(obj, ensure_ascii=False) + "\n"
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except OSError as exc:
+                if uncertain_on_write_error:
+                    raise DeliveryUnknownError(f"grok agent への書込結果が不明: {exc}") from exc
+                raise RelayError(f"grok agent への書込失敗: {exc}") from exc
 
-    def _rpc(self, method: str, params: dict, timeout: float) -> dict:
+    def _rpc(self, method: str, params: dict, timeout: float, *, sent_unknown: bool = False) -> dict:
         rid = self._next_id()
-        self._send_raw({"jsonrpc": "2.0", "id": rid, "method": method, "params": params})
+        self._send_raw(
+            {"jsonrpc": "2.0", "id": rid, "method": method, "params": params},
+            uncertain_on_write_error=sent_unknown,
+        )
+        err_cls = DeliveryUnknownError if sent_unknown else RelayError
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             try:
@@ -319,13 +329,13 @@ class GrokAcpRelay:
             except queue.Empty:
                 proc = self._proc
                 if proc is not None and proc.poll() is not None:
-                    raise RelayError(f"{method}: grok agent が終了した rc={proc.returncode}")
+                    raise err_cls(f"{method}: grok agent が終了した rc={proc.returncode}")
                 continue
             if msg.get("id") == rid:
                 if "error" in msg:
-                    raise RelayError(f"{method}: {msg['error']}")
+                    raise err_cls(f"{method}: {msg['error']}")
                 return msg.get("result") or {}
-        raise RelayError(f"{method}: timeout after {timeout}s")
+        raise err_cls(f"{method}: timeout after {timeout}s")
 
     # ---- inbound request (承認) ---------------------------------------
 
@@ -476,12 +486,14 @@ class GrokAcpRelay:
                 "session/prompt",
                 {"sessionId": session_id, "prompt": [{"type": "text", "text": text}]},
                 timeout=TIMEOUT_PROMPT,
+                sent_unknown=True,
             )
             stop = result.get("stopReason") or "unknown"
             completed = True
-            # stopReason は分類せずラベルに残す。実測できたのは "end_turn" だけで、
-            # 他の値を失敗と決めつけると成功を Tier3 に落としかねない。
             return f"tier1-prompt:{stop}"
+        except DeliveryUnknownError:
+            self.close()
+            raise
         except RelayError:
             self.close()
             raise
