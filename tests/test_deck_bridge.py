@@ -754,3 +754,110 @@ def test_wave7_profiles_tldr_handoff_prompt_and_impl_result(tmp_path: Path, monk
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_duplicate_live_content_rejected_even_with_new_idempotency_key(tmp_path: Path) -> None:
+    from roundtable import deck_bridge
+    from roundtable.roundtable_os import build_relay_packets, create_topic_workspace
+    from roundtable.seat_adapters import AdapterHealth, AdapterRegistry, DispatchReceipt
+
+    sent_calls: list[str] = []
+
+    class _DeliveredStub:
+        provider = "codex"
+        tier = 1
+        capabilities = frozenset({"send"})
+
+        def health(self) -> AdapterHealth:
+            return AdapterHealth("codex", 1, True, "stub", "ok")
+
+        def usage_status(self):
+            raise NotImplementedError
+
+        def dispatch(self, *, invocation_id: str, topic_slug: str, instruction: str, dry_run: bool = True, thread_ref: str | None = None) -> DispatchReceipt:
+            if not dry_run:
+                sent_calls.append(invocation_id)
+            return DispatchReceipt(invocation_id=invocation_id, provider="codex", transport="stub", tier=1, status="delivered" if not dry_run else "queued_manual", detail="ok")
+
+    root = tmp_path.resolve() / "dup-root"
+    create_topic_workspace(root, slug="dup-topic", title="二重送信防止", repos=["ai-round-table"], providers=["codex"])
+    reg = AdapterRegistry(adapters={"codex": _DeliveredStub()})
+    base_payload = {"topicSlug": "dup-topic", "mode": "設計", "prompt": "同じ質問を送る", "providers": ["codex"], "dryRun": False}
+    shown = deck_bridge.preview_deck_dispatch(root, base_payload)
+    assert shown["ok"] is True
+
+    first = deck_bridge.enqueue_deck_dispatch(
+        root,
+        {**base_payload, "idempotencyKey": "ui-click-1", "reviewedDigest": shown["reviewedDigest"]},
+        registry=reg,
+    )
+    assert first["ok"] is True
+    assert len(sent_calls) == 1
+
+    # 別 idempotencyKey でも同一ラウンド・同一宛先・同一本文の実送信は 409 で拒否
+    second = deck_bridge.enqueue_deck_dispatch(
+        root,
+        {**base_payload, "idempotencyKey": "ui-click-2", "reviewedDigest": shown["reviewedDigest"]},
+        registry=reg,
+    )
+    assert second["ok"] is False
+    assert second.get("status_code") == 409
+    assert len(sent_calls) == 1
+
+    # 次ラウンドへ進めた後は同じ本文でも新しいラウンドとして送信可能
+    build_relay_packets(root, "dup-topic", focus_prompt="次ラウンドへ進行", target_providers=["codex"])
+    third = deck_bridge.enqueue_deck_dispatch(
+        root,
+        {**base_payload, "idempotencyKey": "ui-click-3", "reviewedDigest": shown["reviewedDigest"]},
+        registry=reg,
+    )
+    assert third["ok"] is True
+    assert len(sent_calls) == 2
+
+
+def test_outside_tamper_on_seats_or_minutes_blocks_deck_dispatch(tmp_path: Path) -> None:
+    import pytest
+    from roundtable import deck_bridge
+    from roundtable.ledger import LedgerDirtyError
+    from roundtable.roundtable_os import create_topic_workspace
+    from roundtable.seat_adapters import AdapterHealth, AdapterRegistry, DispatchReceipt
+
+    sent_calls: list[str] = []
+
+    class _SpyAdapter:
+        provider = "codex"
+        tier = 1
+        capabilities = frozenset({"send"})
+
+        def health(self) -> AdapterHealth:
+            return AdapterHealth("codex", 1, True, "stub", "ok")
+
+        def usage_status(self):
+            raise NotImplementedError
+
+        def dispatch(self, *, invocation_id: str, **kwargs) -> DispatchReceipt:
+            sent_calls.append(invocation_id)
+            return DispatchReceipt(invocation_id=invocation_id, provider="codex", transport="stub", tier=1, status="delivered", detail="ok")
+
+    for target_file in ("seats.json", "minutes.md"):
+        root = tmp_path.resolve() / f"tamper-{target_file}"
+        create_topic_workspace(root, slug="t-slug", title="改ざん検査", repos=["ai-round-table"], providers=["codex"])
+        reg = AdapterRegistry(adapters={"codex": _SpyAdapter()})
+        payload = {"topicSlug": "t-slug", "mode": "設計", "prompt": "検査", "providers": ["codex"], "dryRun": False}
+        shown = deck_bridge.preview_deck_dispatch(root, payload)
+
+        p = root / "minutes" / "t-slug" / target_file
+        if target_file == "seats.json":
+            data = json.loads(p.read_text(encoding="utf-8"))
+            data["rt/t-slug/codex"]["thread_ref"] = "11111111-2222-3333-4444-555555555555"
+            p.write_text(json.dumps(data), encoding="utf-8")
+        else:
+            p.write_text(p.read_text(encoding="utf-8") + "\n改ざん追記\n", encoding="utf-8")
+
+        with pytest.raises(LedgerDirtyError):
+            deck_bridge.enqueue_deck_dispatch(
+                root,
+                {**payload, "reviewedDigest": shown["reviewedDigest"]},
+                registry=reg,
+            )
+        assert sent_calls == []
