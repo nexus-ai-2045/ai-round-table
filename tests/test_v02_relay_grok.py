@@ -766,3 +766,51 @@ def test_prompt_blocks_until_turn_completion(fake_grok):
     assert done.is_set(), "send() が返らない (許可応答が届いていない可能性)"
     assert agent.client_responses, "許可応答なしに turn が完了している"
     relay.close()
+
+
+def test_prompt_exit_or_error_raises_delivery_unknown_without_tier3_fallback(fake_grok, monkeypatch):
+    """session/prompt 送信後の異常終了・エラーは未送信と言えないため DeliveryUnknownError とし Tier3 へ縮退しない。"""
+    from roundtable.relay import DeliveryUnknownError
+    from roundtable.seat_adapters import AcpSeatAdapter, AdapterHealth, AdapterRegistry
+
+    # 1) 許可応答後に turn error で抜けるケース -> FallbackRelay が Tier3 を呼ばない
+    agent = FakeAgent(
+        permission_options=PERMISSION_OPTIONS,
+        prompt_error={"code": -32000, "message": "turn aborted"},
+    )
+    fake_grok(agent)
+    tier3_calls: list[str] = []
+    monkeypatch.setattr(Tier3Relay, "send", lambda self, seat, text: tier3_calls.append(text) or "delivered")
+    wrapped = FallbackRelay(_relay(), Tier3Relay())
+    with pytest.raises(DeliveryUnknownError):
+        wrapped.send({"thread_ref": "sid-1"}, "packet")
+    assert tier3_calls == []
+    wrapped.close()
+
+    # 2) session/prompt 送信直後にプロセスが rc=1 で落ちたケース -> SeatAdapter も delivery-unknown で停止
+    class _CrashAfterPromptAgent(FakeAgent):
+        def handle(self, line: str) -> None:
+            msg = json.loads(line)
+            if msg.get("method") == "session/prompt":
+                self.received.append(msg)
+                fake_grok.created[-1].returncode = 1
+                self.out.put(None)
+                return
+            super().handle(line)
+
+    crash_agent = _CrashAfterPromptAgent()
+    fake_grok(crash_agent)
+    grok_adapter = AcpSeatAdapter("grok", "grok", "/Applications/Grok Bot.app")
+    monkeypatch.setattr(grok_adapter, "health", lambda: AdapterHealth("grok", 1, True, "grok-acp", "ok"))
+    monkeypatch.setattr("roundtable.relay_grok.resolve_grok_binary", lambda _=None: "fake-grok")
+    reg = AdapterRegistry(adapters={"grok": grok_adapter})
+    rec = reg.dispatch_with_safe_fallback(
+        provider="grok",
+        invocation_id="inv-grok-crash",
+        topic_slug="t1",
+        instruction="check safety",
+        dry_run=False,
+        thread_ref="sid-1",
+    )
+    assert rec.status == "delivery-unknown"
+    assert rec.tier != 3

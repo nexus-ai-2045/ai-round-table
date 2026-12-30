@@ -20,6 +20,11 @@
           "file": "tests/test_v02_relay.py",
           "signature_hash": "a1a70b169894161c551f0ebd9cb3b87d659e370ad6077b30fd8327a1fb43f1db",
           "body_hash": "b21f3b2873cfd70bfd7250908b2be172373adfa75563fbffb8f34a39e4c46e7b"
+        },
+        "tests::test_v02_relay_grok::test_prompt_exit_or_error_raises_delivery_unknown_without_tier3_fallback": {
+          "file": "tests/test_v02_relay_grok.py",
+          "signature_hash": "d1cdb7aaf72983593c506f7b614c586430990dd8d3a4e665c27df866f3b1aeeb",
+          "body_hash": "87e46605ad2805ba8668c7d708134c42f4596e2a1f7cbaefcd0caa928dd7af65"
         }
       }
     },
@@ -34,6 +39,11 @@
           "file": "tests/test_codex_frozen_send.py",
           "signature_hash": "af71b602db787bf67eb2eaf7615df156c77f4fc5e961c3b608f466f7e14eaa4a",
           "body_hash": "25f8e007745a28b19875d524064caf6eabf7efabae72a95d22ac6d0e508c0e8c"
+        },
+        "tests::test_deck_bridge::test_duplicate_live_content_rejected_even_with_new_idempotency_key": {
+          "file": "tests/test_deck_bridge.py",
+          "signature_hash": "9302e0e2797f74013b416ca0b75bb2057be2bd6ac552c01f7fdff28007e2ef4c",
+          "body_hash": "ffa13fffc75b5fd11e4e2f28461695dd84f1e12cda9aa24bd072a6aadc8b91b7"
         },
         "tests::test_followup::test_claim_is_durable_and_never_repeats": {
           "file": "tests/test_followup.py",
@@ -58,6 +68,11 @@
     },
     "invariant.stop_on_outside_edit": {
       "verifier_symbols": {
+        "tests::test_deck_bridge::test_outside_tamper_on_seats_or_minutes_blocks_deck_dispatch": {
+          "file": "tests/test_deck_bridge.py",
+          "signature_hash": "a8d295cfeaab7f9fba5384ce412a310c861d548ece710d21b0ccf0c0cb1c32bc",
+          "body_hash": "3b4ff9d7b9b7735b0a731d47ea6fa7492a7813ab6caebf0c638e32f8659913cb"
+        },
         "tests::test_followup::test_tampered_message_blocks_claim": {
           "file": "tests/test_followup.py",
           "signature_hash": "b4a9ef436005b4803f8f1d013087723fceaa69036bc6cc6bd82d7c9352a51d74",

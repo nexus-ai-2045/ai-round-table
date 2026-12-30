@@ -63,12 +63,23 @@ def _topic_lock_path(root: Path, slug: str, name: str) -> Path:
     return root / ".locks" / clean / f"{name}.lock"
 
 
+def require_topic_ledger_clean(root: Path, slug: str) -> None:
+    """管理 Git ルート上で議題ファイル群が台帳外から書き換えられていれば LedgerDirtyError で止める。"""
+    if not _is_managed_git_root(root):
+        return
+    tdir = topic_dir(root, validate_slug(slug))
+    targets = [p for p in (tdir / "journal.json", tdir / "seats.json", tdir / "minutes.md") if p.exists()]
+    if targets:
+        ledger.require_clean(root, targets)
+
+
 def _update_journal(
     root: Path,
     slug: str,
     mutator,
     *,
     commit_message: str = "roundtable-os: update journal",
+    require_all_topic_files: bool = False,
 ) -> Any:
     clean = validate_slug(slug)
     tdir = topic_dir(root, clean)
@@ -78,8 +89,15 @@ def _update_journal(
 
     with FileLock(lock_path):
         managed = _is_managed_git_root(root)
-        if managed and journal_path.exists():
-            ledger.require_clean(root, [journal_path])
+        if managed:
+            candidates = (
+                (journal_path, tdir / "seats.json", tdir / "minutes.md")
+                if require_all_topic_files
+                else (journal_path,)
+            )
+            clean_targets = [p for p in candidates if p.exists()]
+            if clean_targets:
+                ledger.require_clean(root, clean_targets)
         if journal_path.exists():
             journal = json.loads(journal_path.read_text(encoding="utf-8"))
         else:

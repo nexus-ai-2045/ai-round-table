@@ -42,6 +42,7 @@ from .memory_db import (
     get_idea,
     get_topic_memory_bundle,
     list_targeted_questions,
+    memory_db_path,
     open_conflict,
     promote_idea,
     record_decision,
@@ -62,6 +63,7 @@ from .roundtable_os import (
     prepare_worktree_handoff,
     record_impl_result,
     record_learning,
+    require_topic_ledger_clean,
     summarize_topic_os_state,
 )
 from .seat_adapters import AdapterRegistry
@@ -307,29 +309,84 @@ def _map_state(raw_state: str) -> str:
     return "idle"
 
 
+_EXPORT_CACHE_LOCK = threading.Lock()
 _EXPORT_CACHE: dict[Path, tuple[tuple[Any, ...], dict[str, Any]]] = {}
+_SESSION_CACHE: dict[Path, tuple[tuple[Any, ...], str]] = {}
+_SYNCED_MEM_SIG: dict[Path, tuple[Any, ...]] = {}
+_DETAIL_CACHE: dict[Path, tuple[tuple[Any, ...], str]] = {}
 
 
-def _topic_signature(tdir: Path) -> tuple[Any, ...]:
+def _lstat_sig(path_str: str) -> tuple[Any, ...] | None:
+    try:
+        st = os.lstat(path_str)
+    except OSError:
+        return None
+    return (st.st_mode, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def _parents_sig(directory: Path) -> tuple[Any, ...]:
+    entries: list[Any] = []
+    for parent in (directory, *directory.parents):
+        st = os.lstat(str(parent))
+        entries.append((st.st_mode, st.st_dev, st.st_ino))
+    return tuple(entries)
+
+
+def _dir_files_sig(dir_str: str) -> tuple[Any, ...] | None:
+    try:
+        dir_st = os.lstat(dir_str)
+        names = sorted(os.listdir(dir_str))
+    except OSError:
+        return None
+    items: list[Any] = [(dir_st.st_mode, dir_st.st_dev, dir_st.st_ino)]
+    for name in names:
+        items.append((name, _lstat_sig(os.path.join(dir_str, name))))
+    return tuple(items)
+
+
+def _topic_signature(tdir: Path, *, parents_sig: tuple[Any, ...] | None = None) -> tuple[Any, ...]:
     """export_topic が読む全ファイルの識別情報。symlink への差し替えも変化として出る。
 
     親フォルダは、無関係な追加で時刻が動くので、差し替えの分かる項目だけを見る。
     """
-    entries: list[Any] = []
-    for parent in tdir.parents:
-        st = parent.lstat()
-        entries.append((st.st_mode, st.st_dev, st.st_ino))
-    deliveries = tdir / "deliveries"
-    names = sorted(os.listdir(deliveries)) if deliveries.is_dir() else []
-    for path in (tdir, tdir / "seats.json", tdir / "journal.json", tdir / "minutes.md",
-                 deliveries, *(deliveries / n for n in names)):
-        try:
-            st = path.lstat()
-        except FileNotFoundError:
-            entries.append(None)
-            continue
-        entries.append((path.name, st.st_mode, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))
-    return tuple(entries)
+    tdir_str = str(tdir)
+    p_sig = parents_sig if parents_sig is not None else _parents_sig(tdir.parent)
+    deliv_str = os.path.join(tdir_str, "deliveries")
+    return (
+        p_sig,
+        _lstat_sig(tdir_str),
+        _lstat_sig(os.path.join(tdir_str, "seats.json")),
+        _lstat_sig(os.path.join(tdir_str, "journal.json")),
+        _lstat_sig(os.path.join(tdir_str, "minutes.md")),
+        _dir_files_sig(deliv_str),
+    )
+
+
+def _topic_extended_signature(tdir: Path, *, parents_sig: tuple[Any, ...] | None = None) -> tuple[Any, ...]:
+    tdir_str = str(tdir)
+    return (
+        _topic_signature(tdir, parents_sig=parents_sig),
+        _lstat_sig(os.path.join(tdir_str, "scratch", "collected_opinions.json")),
+        _dir_files_sig(os.path.join(tdir_str, "specs")),
+    )
+
+
+def _sqlite_sig(db_path: Path) -> tuple[Any, ...]:
+    db_str = str(db_path)
+    wal_str = f"{db_str}-wal"
+    db_header = b""
+    wal_header = b""
+    try:
+        with open(db_str, "rb") as fh:
+            db_header = fh.read(32)
+    except OSError:
+        pass
+    try:
+        with open(wal_str, "rb") as fh:
+            wal_header = fh.read(32)
+    except OSError:
+        pass
+    return (_lstat_sig(db_str), db_header, _lstat_sig(wal_str), wal_header)
 
 
 def _export_if_changed(root: Path, slug: str) -> dict[str, Any]:
@@ -339,12 +396,14 @@ def _export_if_changed(root: Path, slug: str) -> dict[str, Any]:
         signature = _topic_signature(tdir)
     except OSError:
         return export_topic(root, slug)
-    cached = _EXPORT_CACHE.get(tdir)
+    with _EXPORT_CACHE_LOCK:
+        cached = _EXPORT_CACHE.get(tdir)
     if cached and cached[0] == signature:
         return cached[1]
     exported = export_topic(root, slug)
     if exported.get("status") == "available":
-        _EXPORT_CACHE[tdir] = (signature, exported)
+        with _EXPORT_CACHE_LOCK:
+            _EXPORT_CACHE[tdir] = (signature, exported)
     return exported
 
 
@@ -359,14 +418,34 @@ def build_deck_state(
     sessions: list[dict[str, Any]] = []
 
     if minutes_root.is_dir():
-        slugs = sorted(p.name for p in minutes_root.iterdir() if p.is_dir())
+        shared_parents_sig: tuple[Any, ...] | None = None
+        try:
+            shared_parents_sig = _parents_sig(minutes_root)
+        except OSError:
+            shared_parents_sig = None
+        slugs = sorted(os.listdir(minutes_root))
         for slug in slugs:
+            tdir = minutes_root / slug
+            if not tdir.is_dir():
+                continue
+            ext_sig: tuple[Any, ...] | None = None
+            if shared_parents_sig is not None:
+                try:
+                    ext_sig = (root.name, _topic_extended_signature(tdir, parents_sig=shared_parents_sig))
+                except OSError:
+                    ext_sig = None
+            if ext_sig is not None:
+                with _EXPORT_CACHE_LOCK:
+                    cached_sess = _SESSION_CACHE.get(tdir)
+                if cached_sess is not None and cached_sess[0] == ext_sig:
+                    sessions.append(json.loads(cached_sess[1]))
+                    continue
+
             exported = _export_if_changed(root, slug)
             if exported.get("status") != "available":
                 continue
 
             os_summary = summarize_topic_os_state(root, slug)
-            tdir = root / "minutes" / slug
             journal_meta: dict[str, Any] = {}
             try:
                 jp = tdir / "journal.json"
@@ -494,7 +573,7 @@ def build_deck_state(
             )
 
             suggested_spec, suggested_reason = _build_suggested_spec_draft(threads, slug)
-            sessions.append({
+            sess_entry = {
                 "id": f"sess-{slug}",
                 "slug": slug,
                 "title": topic_title,
@@ -512,7 +591,11 @@ def build_deck_state(
                 "collectedCount": collected_count,
                 "latestSpecVersion": os_summary["latest_spec_version"],
                 "threads": threads,
-            })
+            }
+            if ext_sig is not None:
+                with _EXPORT_CACHE_LOCK:
+                    _SESSION_CACHE[tdir] = (ext_sig, json.dumps(sess_entry, ensure_ascii=False))
+            sessions.append(sess_entry)
 
     chosen_session = (
         next((s for s in sessions if s["slug"] == active_slug), None)
@@ -546,6 +629,33 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
     journal_path = tdir / "journal.json"
     if not journal_path.exists():
         raise ValueError(f"unknown topic: {clean_slug}")
+
+    mem_db_path = memory_db_path(root)
+    ext_sig: tuple[Any, ...] | None = None
+    try:
+        ext_sig = _topic_extended_signature(tdir)
+    except OSError:
+        ext_sig = None
+
+    with _EXPORT_CACHE_LOCK:
+        synced_sig = _SYNCED_MEM_SIG.get(tdir)
+    if ext_sig is None or synced_sig != ext_sig or not mem_db_path.exists():
+        try:
+            sync_topic_to_memory(root, clean_slug)
+            if ext_sig is not None:
+                with _EXPORT_CACHE_LOCK:
+                    _SYNCED_MEM_SIG[tdir] = ext_sig
+        except Exception:
+            pass
+
+    detail_sig: tuple[Any, ...] | None = None
+    if ext_sig is not None:
+        detail_sig = (ext_sig, _sqlite_sig(mem_db_path))
+        with _EXPORT_CACHE_LOCK:
+            cached_detail = _DETAIL_CACHE.get(tdir)
+        if cached_detail is not None and cached_detail[0] == detail_sig:
+            return json.loads(cached_detail[1])
+
     journal = json.loads(journal_path.read_text(encoding="utf-8"))
     actions = journal.get("human_actions") or []
     adopts = [a for a in actions if a.get("action") == "workspace.adopt"]
@@ -597,10 +707,6 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
                 "at": str(a.get("at") or ""),
             }
     summary = summarize_topic_os_state(root, clean_slug)
-    try:
-        sync_topic_to_memory(root, clean_slug)
-    except Exception:
-        pass
     mem_bundle = get_topic_memory_bundle(root, clean_slug)
     by_seat, _diffs = _read_collected_opinions(tdir)
     open_blocking_q = sum(
@@ -611,7 +717,7 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
         list(by_seat.values()),
         open_blocking_questions=open_blocking_q,
     )
-    return {
+    result = {
         "ok": True,
         "slug": clean_slug,
         "latestSpecVersion": latest_spec_ver,
@@ -625,6 +731,11 @@ def build_topic_detail(root: Path, slug: str) -> dict[str, Any]:
         "aiProfiles": list_profiles(),
         "statechartMermaid": render_statechart_mermaid(consensus_info["stage"]),
     }
+    if ext_sig is not None:
+        fresh_sig = (ext_sig, _sqlite_sig(mem_db_path))
+        with _EXPORT_CACHE_LOCK:
+            _DETAIL_CACHE[tdir] = (fresh_sig, json.dumps(result, ensure_ascii=False))
+    return result
 
 
 def _seat_thread_refs(root: Path, slug: str) -> dict[str, str]:
@@ -718,6 +829,7 @@ def enqueue_deck_dispatch(
 
     reg = registry or AdapterRegistry()
 
+    require_topic_ledger_clean(root, slug)
     tdir = topic_dir(root, slug)
     thread_refs = _seat_thread_refs(root, slug)
 
@@ -767,12 +879,18 @@ def enqueue_deck_dispatch(
 
         def _reserve_claims(_tdir: Path, journal: dict[str, Any]) -> bool:
             invs = journal.setdefault("invocations", {})
+            cur_round = int(journal.get("round") or 1)
+            content_key = f"r{cur_round}:{digest}"
             if idempotency_key and any(
                 isinstance(v, dict) and v.get("idempotency_key") == idempotency_key
                 for v in invs.values()
             ):
                 return False
-            cur_round = int(journal.get("round") or 1)
+            if any(
+                isinstance(v, dict) and v.get("content_digest") == content_key
+                for v in invs.values()
+            ):
+                return False
             for pkt, inv_id in zip(plan["packets"], inv_ids):
                 claim_field = (
                     "codex_send_claim" if pkt["provider"] == "codex"
@@ -785,6 +903,7 @@ def enqueue_deck_dispatch(
                     "round": cur_round,
                     "state": "prepared",
                     "requested_at": requested_at,
+                    "content_digest": content_key,
                     claim_field: True,
                 }
                 if idempotency_key:
@@ -797,12 +916,13 @@ def enqueue_deck_dispatch(
             slug,
             _reserve_claims,
             commit_message=f"roundtable-os: claim before send ({slug})",
+            require_all_topic_files=True,
         )
         if not reserved:
             return {
                 "ok": False,
                 "status_code": 409,
-                "message": "同一 idempotencyKey の依頼は既に予約・送信済みです（二重送信防止）",
+                "message": "同一ラウンドで同じ宛先・本文（または同一 idempotencyKey）の依頼は既に予約・送信済みです（二重送信防止）",
             }
 
     receipts: list[dict[str, Any]] = []
@@ -888,6 +1008,7 @@ def enqueue_deck_dispatch(
                     # 予約前または未送信確定で Tier3 手動待機に落ちた場合は claim を外す
                     for ck in ("codex_send_claim", "grok_send_claim", "claude_send_claim", "antigravity_send_claim"):
                         existing_inv.pop(ck, None)
+                    existing_inv.pop("content_digest", None)
                     existing_inv["state"] = "prepared"
                     existing_inv["detail"] = row["detail"]
                 invs[inv_id] = existing_inv
